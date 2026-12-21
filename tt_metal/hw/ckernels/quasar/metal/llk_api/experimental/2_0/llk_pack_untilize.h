@@ -71,7 +71,8 @@ __attribute__((noinline)) void llk_pack_untilize_init(const std::uint32_t l1_bas
 
 /**
  * @brief Untilize `block_rt_dim` rows of `block_ct_dim` Dest tiles to L1. `base_ptr` is the output's first L1 tile
- * index relative to the init's base; row r goes to tile row base_ptr + r * full_ct_dim, column block block_c_index.
+ * index relative to the init's base; row r goes to tile row base_ptr + r * full_ct_dim, column block block_c_index,
+ * shifted down by `row_offset` row-major rows.
  * @tparam dest_full_tiles: as on llk_pack_untilize_init (must match it).
  */
 template <
@@ -88,7 +89,8 @@ inline void llk_pack_untilize(
     std::uint32_t block_rt_dim,
     std::uint32_t base_ptr,
     const std::uint32_t block_c_index = 0,
-    const std::uint32_t tile_dst_rt_offset = 0) {
+    const std::uint32_t tile_dst_rt_offset = 0,
+    const std::uint32_t row_offset = 0) {
     namespace qd = ckernel::experimental::llk_detail;
     // L1 rows one tile wide (32 datums): a tile holds tile_rows of them; a row-major tile row is full_ct_dim wide.
     constexpr std::uint32_t tile_rows = OUT_DESC.shape.num_faces_r_dim * OUT_DESC.shape.face_r_dim;
@@ -100,7 +102,8 @@ inline void llk_pack_untilize(
     qd::tdma_guard_note<qd::PACK0>();
     for (std::uint32_t r = 0; r < block_rt_dim; ++r) {
         const std::uint32_t dest_idx = r * block_ct_dim + tile_dst_rt_offset + tile_dst_ct_offset;
-        const std::uint32_t l1_idx = (base_ptr + r * full_ct_dim) * tile_rows + block_c_index * block_ct_dim;
+        const std::uint32_t l1_idx =
+            (base_ptr + r * full_ct_dim) * tile_rows + row_offset * full_ct_dim + block_c_index * block_ct_dim;
         if constexpr (_llk_pack_untilize_is_strided_(OUT_DESC.shape) && dest_full_tiles) {
             _llk_pack_untilize_(dest_idx, l1_idx, OUT_DESC.shape, ckernel::DEFAULT_TENSOR_SHAPE);
         } else {
