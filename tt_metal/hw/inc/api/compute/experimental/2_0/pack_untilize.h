@@ -210,7 +210,11 @@ ALWI void pack_untilize_src_to_dest_block(
  * from OUT. Pair with pack_untilize_dest_block / pack_untilize_uninit.
  * Quasar: programs a Pack0 buffer descriptor at out's base, the packer input format (Float32 with a 32-bit Dest),
  * L1 accumulation off, and the untilize strides + MOP. out's base is the DFB ring base, so one init serves every
- * back() of the ring. Re-init when another op ran in between (Quasar rule). 32x32 tiles; formats as pack_init.
+ * back() of the ring. Re-init when another op ran in between (Quasar rule). Formats as pack_init.
+ * Output tile shape (legacy: the output CB's face geometry): 32x32, or a tile of one face row (for example 1x32, one
+ * output row per tile): then only the first rows of each Dest tile are untilized. dest_full_tiles says what Dest
+ * holds in that case: tiles of out's shape (default), or 32x32 tiles (for example a reduce result of which only the
+ * first row is packed). Blackhole lays both out the same way in Dest, so it has no effect there.
  * Programs the packer ReLU `relu`, as pack_init does (legacy: pack_relu_config before the untilize), so an untilize
  * can apply the ReLU and the ReLU of an earlier init never carries into this one.
  *
@@ -224,6 +228,7 @@ ALWI void pack_untilize_src_to_dest_block(
  * | Template   | dense         | Packs two 2-face tiles in a single 4-face region  | bool       | true/false                | False (default false) |
  * | Template   | relu          | Packer ReLU, as pack_init                         | Relu       | None, Zero, MinThreshold, MaxThreshold | False (default None) |
  * | Template   | relu_threshold| Threshold of the threshold modes, as pack_init    | uint32_t   | 0 unless a threshold mode | False (default 0)     |
+ * | Template   | dest_full_tiles | out's tiles are not 32x32: Dest holds 32x32 tiles | bool     | true/false                | False (default false) |
  * | Function   | out           | Output operand (row-major destination; format+geometry) | LLKOperand |                     | True                  |
  */
 // clang-format on
@@ -236,6 +241,7 @@ template <
     bool dense = false,
     Relu relu = Relu::None,
     std::uint32_t relu_threshold = 0,
+    bool dest_full_tiles = false,
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
@@ -253,7 +259,8 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
           narrow_row,
           row_num_datums,
           dense,
-          detail::relu_config<relu, relu_threshold>()>(out.l1_address)));
+          detail::relu_config<relu, relu_threshold>(),
+          dest_full_tiles>(out.l1_address)));
 }
 
 // clang-format off
@@ -268,6 +275,7 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
  * pack_untilize_dest_init.
  * Quasar: tile row r of out starts full_ct_dim * r tiles after out's first tile. Contiguous out (stride 1, asserted):
  * bind its DFB BLOCKED or 1:1, since a multi-thread STRIDED binding gives stride_tiles > 1.
+ * Tiles of out count in out's tile shape (with 1x32 tiles, output_tile_index counts output rows of one tile width).
  *
  * | Param Type | Name               | Description                                                    | Type       | Valid Range                             | Required              |
  * |------------|--------------------|----------------------------------------------------------------|------------|-----------------------------------------|-----------------------|
@@ -279,6 +287,7 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
  * | Template   | tile_dst_ct_offset | Compile-time offset of the tile index in DEST from which to pack | uint32_t | 0 to 7 (0 to 3 if fp32 dest enabled)    | False (default = 0)   |
  * | Template   | dense              | Packs two 2-face tiles in a single 4-face region               | bool       | true/false                              | False (default false) |
  * | Template   | block_rt_dim       | Height of the block in tiles (rows to pack)                    | uint32_t   | >= 1; block must fit the Dest section   | False (default = 1)   |
+ * | Template   | dest_full_tiles    | As on pack_untilize_dest_init (must match it)                  | bool       | true/false                              | False (default false) |
  * | Function   | out                | Output operand (first row-major output tile address)          | LLKOperand |                                         | True                  |
  * | Function   | block_c_index      | Block column index (used when full_ct_dim > block_ct_dim)      | uint32_t   | >= 0                                    | False (default = 0)   |
  * | Function   | tile_dst_rt_offset | Runtime offset of the tile index in DEST from which to pack    | uint32_t   | 0 to 7 (0 to 3 if fp32 dest enabled)    | False (default = 0)   |
@@ -294,6 +303,7 @@ template <
     std::uint32_t tile_dst_ct_offset = 0,
     bool dense = false,
     std::uint32_t block_rt_dim = 1,
+    bool dest_full_tiles = false,
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_dest_block(
@@ -322,7 +332,9 @@ ALWI void pack_untilize_dest_block(
           narrow_row,
           row_num_datums,
           tile_dst_ct_offset,
-          dense>(block_rt_dim, detail::tile_address(out, output_tile_index), block_c_index, tile_dst_rt_offset)));
+          dense,
+          dest_full_tiles>(
+        block_rt_dim, detail::tile_address(out, output_tile_index), block_c_index, tile_dst_rt_offset)));
 }
 
 // clang-format off

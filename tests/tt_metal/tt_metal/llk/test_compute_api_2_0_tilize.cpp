@@ -13,6 +13,8 @@
 // packs n tile rows (block_rt_dim) from Dest tile 2 * k (both Dest offsets are k). _idx: every tile row is reserved
 // (untilize_src: and waited for) at once and each block is picked by the block op's input / output tile index.
 // _relu: the untilize init's packer ReLU, Relu::MaxThreshold at 0.5 (clamp to [0, 0.5]).
+// _r<n>: untilize to out tiles of n rows x 32 (a tile row of the output is n rows): the first n rows of each Dest tile.
+// The input tiles, and so the Dest tiles, have the same shape; with _dest32 they are 32x32 (dest_full_tiles).
 
 #include "compute_api_2_0_test_common.hpp"
 
@@ -34,6 +36,8 @@ struct TilizeCase {
     bool src = false;         // untilize only, Blackhole: pack_untilize_src_to_dest_block
     bool at_once = false;  // untilize only: one reserve (src: and one wait) for all rows; tile indices pick the block
     bool relu = false;     // untilize only: the init's Relu::MaxThreshold at 0.5
+    std::uint32_t out_rows = 32;  // untilize only: rows of an out tile
+    bool dest_full = false;       // untilize only, out_rows < 32: the input / Dest tiles are 32x32 (else out's shape)
 };
 
 std::string tilize_case_name(const ::testing::TestParamInfo<TilizeCase>& info) {
@@ -51,7 +55,8 @@ std::string tilize_case_name(const ::testing::TestParamInfo<TilizeCase>& info) {
     return std::string(op) + "_b" + std::to_string(c.block) + (c.untilize ? "_f" + std::to_string(c.full) : "") +
            format + (c.entry > 1 ? "_e" + std::to_string(c.entry) : "") +
            (c.rt > 1 ? "_rt" + std::to_string(c.rt) + "_off" + std::to_string(c.off) : "") + (c.at_once ? "_idx" : "") +
-           (c.relu ? "_relu" : "");
+           (c.relu ? "_relu" : "") + (c.out_rows != 32 ? "_r" + std::to_string(c.out_rows) : "") +
+           (c.dest_full ? "_dest32" : "");
 }
 
 constexpr std::uint32_t ROWS = 2;  // tile rows
@@ -77,8 +82,11 @@ void run_tilize_case(distributed::MeshDevice& device, const TilizeCase& c) {
     io.entry_tiles = c.entry;
     std::uint32_t op = 0;  // kernel op: 0 tilize, 1 untilize, 2 untilize from L1; + 4: all rows at once; + 8: ReLU
     if (c.untilize) {
-        op = (c.src ? 2 : 1) + (c.at_once ? 4 : 0) + (c.relu ? 8 : 0);
+        op = (c.src ? 2 : 1) + (c.at_once ? 4 : 0) + (c.relu ? 8 : 0) + (c.dest_full ? 16 : 0);
     }
+    const std::uint32_t in_rows = c.dest_full ? 32 : c.out_rows;
+    io.in_tile_rows = in_rows;
+    io.out_tile_rows = c.out_rows;
     io.ct_args = {
         {"op", op},
         {"rows", ROWS},
@@ -88,14 +96,29 @@ void run_tilize_case(distributed::MeshDevice& device, const TilizeCase& c) {
         {"rt", c.rt},
         {"off", c.off}};
     io.inputs.push_back(random_tiles(h * n, 7 * c.block + c.full + (c.fp32 ? 100 : 0)));
+    io.inputs[0].resize(h * n * in_rows * 32);
     io.out_tiles.push_back(n);
     io.in_depth.push_back((c.src && c.at_once ? ROWS * c.full : 2 * c.rt * c.block) / c.entry);
     io.out_depth.push_back(2 * c.rt * c.full / c.entry);
     const std::vector<Tiles> outs = run_program(device, io);
 
     const Tiles& in = io.inputs[0];
-    Tiles want(in.size());
     const std::uint32_t width = c.full * 32;
+    if (c.out_rows != 32) {
+        // Row-major output, out_rows rows per tile row: the first out_rows rows of each input tile's top faces.
+        const std::uint32_t face_elems = (c.dest_full ? 16 : in_rows) * 16;
+        Tiles want(ROWS * c.out_rows * width);
+        for (std::uint32_t row = 0; row < ROWS * c.out_rows; ++row) {
+            for (std::uint32_t col = 0; col < width; ++col) {
+                want[row * width + col] =
+                    in[untilize_in_tile(c, row / c.out_rows, col / 32) * in_rows * 32 + (col % 32 / 16) * face_elems +
+                       (row % c.out_rows) * 16 + col % 16];
+            }
+        }
+        EXPECT_TRUE(tiles_equal(outs[0], want));
+        return;
+    }
+    Tiles want(in.size());
     for (std::uint32_t row = 0; row < ROWS * 32; ++row) {
         for (std::uint32_t col = 0; col < width; ++col) {
             const std::uint32_t rm = row * width + col, tiled = tiled_index(row, col, c.full);
@@ -132,6 +155,8 @@ std::vector<TilizeCase> tilize_cases() {
         {true, 2, 4, false, 1, false, 2, 1},
         {.untilize = true, .block = 2, .full = 4, .fp32 = false, .at_once = true},
         {.untilize = true, .block = 2, .full = 4, .fp32 = false, .relu = true},
+        {.untilize = true, .block = 2, .full = 4, .fp32 = false, .out_rows = 1},
+        {.untilize = true, .block = 2, .full = 4, .fp32 = false, .at_once = true, .out_rows = 1, .dest_full = true},
     };
 }
 

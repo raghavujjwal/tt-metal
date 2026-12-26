@@ -35,7 +35,8 @@ template <
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
     bool dense = false,
-    std::uint32_t relu_config = 0>
+    std::uint32_t relu_config = 0,
+    bool dest_full_tiles = false>  // no effect here: a Dest tile slot is full size whatever the tile shape
 inline void llk_pack_untilize_init(
     [[maybe_unused]] const std::uint32_t l1_base = 0) {  // Quasar's buffer-descriptor base; unused here
     // Packer ReLU, output formats, then the untilize MOP/strides, then the untilize dest-offset registers.
@@ -58,7 +59,8 @@ template <
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
     std::uint32_t tile_dst_ct_offset = 0,
-    bool dense = false>
+    bool dense = false,
+    bool dest_full_tiles = false>  // no effect here, as on llk_pack_untilize_init
 inline void llk_pack_untilize(
     std::uint32_t block_rt_dim,
     std::uint32_t base_ptr,

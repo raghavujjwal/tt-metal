@@ -5,7 +5,8 @@
 // 2.0 tilize / untilize (Quasar and Blackhole) with only the id-free 2.0 compute API.
 // Compile-time args: op (kind in bits 0-1: 0 = tilize, 1 = untilize, 2 = untilize from L1, Blackhole; + 4, untilize:
 // every tile row is reserved (from L1: and waited for) at once and each block is picked by the block op's tile
-// indices; + 8, untilize: packed with ReLU, the init's Relu::MaxThreshold at 0.5), rows (tile rows), block, full (row
+// indices; + 8, untilize: packed with ReLU, the init's Relu::MaxThreshold at 0.5; + 16, untilize to out tiles that are
+// not 32x32: Dest holds 32x32 tiles, dest_full_tiles), rows (tile rows), block, full (row
 // width in tiles), entry (tiles per DFB entry; divides block, so DFB counts are tiles / entry), rt (untilize: tile rows
 // per call; divides rows), off (untilize: Dest offset, used as both tile_dst_ct_offset and tile_dst_rt_offset).
 //   * tilize: per tile row, tilize_block of `block` tiles from a row-major in DFB (rows `block` tiles wide) to out.
@@ -40,6 +41,7 @@ void kernel_main() {
     constexpr bool at_once = (get_arg(args::op) & 4) != 0;
     constexpr ex::Relu relu = (get_arg(args::op) & 8) != 0 ? ex::Relu::MaxThreshold : ex::Relu::None;
     constexpr std::uint32_t relu_threshold = relu == ex::Relu::None ? 0 : 0x3f00;  // Float16_b 0.5
+    constexpr bool dest_full = (get_arg(args::op) & 16) != 0;
     constexpr std::uint32_t rows = get_arg(args::rows);
     constexpr std::uint32_t block = get_arg(args::block);
     constexpr std::uint32_t full = get_arg(args::full);
@@ -86,7 +88,8 @@ void kernel_main() {
             TILE_C_DIM /*row_num_datums*/,
             false /*dense*/,
             relu,
-            relu_threshold>(out.template back<Out>());
+            relu_threshold,
+            dest_full>(out.template back<Out>());
         if constexpr (at_once) {
             out.reserve_back(rows * full / entry);
         }
@@ -108,8 +111,8 @@ void kernel_main() {
                     TILE_C_DIM /*row_num_datums*/,
                     off /*tile_dst_ct_offset*/,
                     false /*dense*/,
-                    rt /*block_rt_dim*/>(
-                    out.template back<Out>(), c, off /*tile_dst_rt_offset*/, at_once ? r * full : 0);
+                    rt /*block_rt_dim*/,
+                    dest_full>(out.template back<Out>(), c, off /*tile_dst_rt_offset*/, at_once ? r * full : 0);
                 ckernel::tile_regs_release();
                 in.pop_front(rt * block / entry);
             }
