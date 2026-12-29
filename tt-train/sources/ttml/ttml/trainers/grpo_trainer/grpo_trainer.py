@@ -381,28 +381,35 @@ class GRPOConfig:
     def __post_init__(self) -> None:
         validate_precision(self.precision)  # a typo stops here, before a device opens and a model is built
 
-        if self.epsilon < 0.0:
-            raise ValueError(f"grpo_config: 'epsilon' must be >= 0.0 (got {self.epsilon}).")
-        if self.epsilon_high is not None and self.epsilon_high < 0.0:
-            raise ValueError(f"grpo_config: 'epsilon_high' must be >= 0.0 (got {self.epsilon_high}).")
+        def _is_finite_num(v: Any) -> bool:
+            return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+
+        if not _is_finite_num(self.epsilon) or not (0.0 <= float(self.epsilon) < 1.0):
+            raise ValueError(f"grpo_config: 'epsilon' must be >= 0.0 and < 1.0 and finite (got {self.epsilon!r}).")
+        if self.epsilon_high is not None and (not _is_finite_num(self.epsilon_high) or float(self.epsilon_high) < 0.0):
+            raise ValueError(f"grpo_config: 'epsilon_high' must be >= 0.0 and finite (got {self.epsilon_high!r}).")
         _allowed_loss_types = {"per_completion", "token_mean"}
         if not isinstance(self.loss_type, str) or self.loss_type not in _allowed_loss_types:
             raise ValueError(
                 f"grpo_config: 'loss_type' must be one of {sorted(_allowed_loss_types)} (got {self.loss_type!r})."
             )
-        if self.kl_coef < 0.0:
-            raise ValueError(f"grpo_config: 'kl_coef' must be >= 0.0 (got {self.kl_coef}).")
-        if self.ratio_mask_min is not None and self.ratio_mask_min <= 0.0:
-            raise ValueError(f"grpo_config: 'ratio_mask_min' must be > 0.0 (got {self.ratio_mask_min}).")
-        if self.ratio_mask_max is not None and self.ratio_mask_max <= 0.0:
-            raise ValueError(f"grpo_config: 'ratio_mask_max' must be > 0.0 (got {self.ratio_mask_max}).")
+        if not _is_finite_num(self.kl_coef) or float(self.kl_coef) < 0.0:
+            raise ValueError(f"grpo_config: 'kl_coef' must be >= 0.0 and finite (got {self.kl_coef!r}).")
+        if self.ratio_mask_min is not None and (
+            not _is_finite_num(self.ratio_mask_min) or float(self.ratio_mask_min) <= 0.0
+        ):
+            raise ValueError(f"grpo_config: 'ratio_mask_min' must be > 0.0 and finite (got {self.ratio_mask_min!r}).")
+        if self.ratio_mask_max is not None and (
+            not _is_finite_num(self.ratio_mask_max) or float(self.ratio_mask_max) <= 0.0
+        ):
+            raise ValueError(f"grpo_config: 'ratio_mask_max' must be > 0.0 and finite (got {self.ratio_mask_max!r}).")
         if (
             self.ratio_mask_min is not None
             and self.ratio_mask_max is not None
-            and self.ratio_mask_min > self.ratio_mask_max
+            and float(self.ratio_mask_min) >= float(self.ratio_mask_max)
         ):
             raise ValueError(
-                f"grpo_config: 'ratio_mask_min' ({self.ratio_mask_min}) must be <= "
+                f"grpo_config: 'ratio_mask_min' ({self.ratio_mask_min}) must be < "
                 f"'ratio_mask_max' ({self.ratio_mask_max})."
             )
 
@@ -1311,7 +1318,7 @@ def ratio_mask_stats(
     tokens = mask_np > 0
     if ratio_mask_min is None and ratio_mask_max is None:
         return np.zeros(int(tokens.sum()), dtype=bool)
-    ratio = np.exp(old_np[tokens] - new_np[tokens])
+    ratio = np.exp(np.clip(old_np[tokens] - new_np[tokens], -80.0, 80.0))
     masked = np.zeros_like(ratio, dtype=bool)
     if ratio_mask_min is not None:
         masked |= ratio < float(ratio_mask_min)
@@ -1911,21 +1918,28 @@ class GRPOTrainer:
         denominator (``global_denom / ddp_world_size``) keeps gradients invariant
         to device count.
         """
+        if kl_coef > 0.0 and nlog_probs_ref is None:
+            raise ValueError("kl_coef > 0 requires nlog_probs_ref")
+        if loss_type == "token_mean" and step_total_tokens is None:
+            raise ValueError("loss_type='token_mean' requires step_total_tokens")
+
         B_local, Tp = nlog_probs_old.shape()
         hi = float(eps if eps_high is None else eps_high)
-        ratio = ttml.ops.unary.exp(nlog_probs_old - nlog_probs_new)
+        # Clamp before exp so a ratio-masked off-policy token cannot produce inf * 0 = NaN.
+        log_ratio = ttml.ops.unary.clip(nlog_probs_old - nlog_probs_new, -20.0, 20.0)
+        ratio = ttml.ops.unary.exp(log_ratio)
         clipped_ratio = ttml.ops.unary.clip(ratio, 1.0 - eps, 1.0 + hi)
 
         surr1 = ratio * adv_ttml
         surr2 = clipped_ratio * adv_ttml
         surr = ttml.ops.binary.min(surr1, surr2)
 
-        per_token_obj = surr
+        kl_term = None
         if kl_coef > 0.0 and nlog_probs_ref is not None:
             log_ref_over_new = ttml.ops.unary.clip(nlog_probs_new - nlog_probs_ref, -20.0, 20.0)
             ones = ttml.autograd.create_tensor(ttml.core.ones_like(log_ref_over_new.get_value()), requires_grad=False)
             kl = ttml.ops.unary.exp(log_ref_over_new) - log_ref_over_new - ones
-            per_token_obj = surr - (kl * float(kl_coef))
+            kl_term = kl * float(kl_coef)
 
         mask_val = mask.get_value()
         effective_mask_val = mask_val
@@ -1944,17 +1958,22 @@ class GRPOTrainer:
             effective_mask_val = ttnn.multiply(mask_val, in_bounds)
 
         if loss_type == "token_mean":
-            global_denom = max(float(step_total_tokens if step_total_tokens is not None else 1.0), 1.0)
-            weight_tt = ttml.autograd.create_tensor(effective_mask_val, requires_grad=False)
+            global_denom = max(float(step_total_tokens), 1.0)
+            surr_weight = ttml.autograd.create_tensor(effective_mask_val, requires_grad=False)
+            kl_weight = ttml.autograd.create_tensor(mask_val, requires_grad=False)
         else:
-            # Per-completion normalised weight: w[i,t] = eff_mask[i,t] / max(sum_t(mask[i,t]), 1)
+            # Per-completion normalised weight: w[i,t] = mask[i,t] / max(sum_t(mask[i,t]), 1).
+            # The ratio mask zeros the surrogate only. KL-to-base still uses the loss mask.
             tokens_per_completion = ttnn.maximum(ttnn.sum(mask_val, dim=1, keepdim=True), 1.0)
-            weight_tt = ttml.autograd.create_tensor(
+            surr_weight = ttml.autograd.create_tensor(
                 ttnn.div(effective_mask_val, tokens_per_completion), requires_grad=False
             )
+            kl_weight = ttml.autograd.create_tensor(ttnn.div(mask_val, tokens_per_completion), requires_grad=False)
             global_denom = float(completions_batch_len)
 
-        weighted_obj = per_token_obj * weight_tt
+        weighted_obj = surr * surr_weight
+        if kl_term is not None:
+            weighted_obj = weighted_obj - kl_term * kl_weight
         weighted_obj_4d = ttml.ops.reshape.reshape(weighted_obj, [1, 1, B_local, Tp])
         per_device_denom = global_denom / ddp_world_size
         return ttml.ops.unary.mean(weighted_obj_4d) * (-float(B_local) * float(Tp) / per_device_denom)
