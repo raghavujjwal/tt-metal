@@ -215,6 +215,9 @@ class InProcessRolloutBatchSource(RolloutBatchSource):
                 num_generations=self._num_generations,
                 generation_time_s=generation_time_s,
             )
+        # A checkpoint taken on the last yielded batch still sees next_batch_idx == total.
+        # Reset only after that yield resumes, so a later epoch does not spin on an empty iterator.
+        self._next_batch_idx = 0
 
     def update_weights(self, model: Any, step: int) -> float:
         self.sampler.update_weights(None, version=step)

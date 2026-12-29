@@ -446,13 +446,21 @@ class GRPOConfig:
                 f"grpo_config: 'checkpoint_format' must be one of {sorted(_allowed_ckpt_formats)} "
                 f"(got {self.checkpoint_format!r})."
             )
-        if self.resume_from_checkpoint is not None and not isinstance(self.resume_from_checkpoint, str):
-            raise TypeError(
-                f"grpo_config: 'resume_from_checkpoint' must be a str or None, "
-                f"got {type(self.resume_from_checkpoint).__name__}."
-            )
-        if self.resume_from_checkpoint is not None and not self.resume_from_checkpoint.strip():
-            raise ValueError("grpo_config: 'resume_from_checkpoint' must be a non-empty path or 'latest'.")
+        if self.resume_from_checkpoint is not None:
+            if not isinstance(self.resume_from_checkpoint, str):
+                raise TypeError(
+                    f"grpo_config: 'resume_from_checkpoint' must be a str or None, "
+                    f"got {type(self.resume_from_checkpoint).__name__}."
+                )
+            stripped_resume = self.resume_from_checkpoint.strip()
+            if not stripped_resume:
+                raise ValueError("grpo_config: 'resume_from_checkpoint' must be a non-empty path or 'latest'.")
+            self.resume_from_checkpoint = stripped_resume
+            if self.checkpoint_format != "dcp":
+                raise ValueError(
+                    "grpo_config: 'resume_from_checkpoint' requires checkpoint_format='dcp' "
+                    f"(got checkpoint_format={self.checkpoint_format!r})."
+                )
 
         # num_generations is the GRPO group size: each prompt must produce at least
         # one completion to form a group (advantages are computed within a group,
@@ -893,11 +901,38 @@ class GRPOMonitor(TrainerCallback):
 
         if self._csv_path is not None:
             os.makedirs(self._output_dir, exist_ok=True)
-            if getattr(trainer, "global_step", 0) > 0 and os.path.isfile(self._csv_path):
+            resumed_step = int(getattr(trainer, "global_step", 0) or 0)
+            if resumed_step > 0 and os.path.isfile(self._csv_path):
                 with open(self._csv_path, mode="r", newline="") as f:
-                    header_row = next(csv.reader(f), None)
-                if header_row:
+                    rows = list(csv.reader(f))
+                if rows:
+                    header_row = rows[0]
                     self._columns = list(header_row)
+                    step_idx = header_row.index("step") if "step" in header_row else None
+                    if step_idx is not None:
+                        kept = [header_row]
+                        truncated = False
+                        for r in rows[1:]:
+                            if step_idx < len(r):
+                                try:
+                                    if int(float(r[step_idx])) > resumed_step:
+                                        truncated = True
+                                        continue
+                                except ValueError:
+                                    pass
+                            kept.append(r)
+                        if truncated:
+                            tmp_fd, tmp_path = tempfile.mkstemp(
+                                dir=self._output_dir, prefix=".grpo_metrics_", suffix=".tmp"
+                            )
+                            try:
+                                with os.fdopen(tmp_fd, mode="w", newline="") as out_f:
+                                    csv.writer(out_f).writerows(kept)
+                                os.replace(tmp_path, self._csv_path)
+                            except BaseException:
+                                if os.path.exists(tmp_path):
+                                    os.unlink(tmp_path)
+                                raise
 
         if self._report_to == "wandb":
             self._start_wandb(trainer)
@@ -2126,6 +2161,8 @@ class GRPOTrainer:
         if not resume_spec:
             return
         if resume_spec == "latest":
+            if not str(self.config.output_dir or "").strip():
+                raise ValueError("GRPOTrainer: resume_from_checkpoint='latest' requires a non-empty output_dir.")
             ckpt_path = find_latest_grpo_checkpoint(self.config.output_dir)
             if ckpt_path is None:
                 logging.info(
@@ -2609,7 +2646,9 @@ class GRPOTrainer:
             for cb in self.callbacks:
                 cb.on_train_begin(self)
             resumed_batch_offset = self.global_step // self.config.num_iterations
-            if self.config.backend.weight_push_before_training and resumed_batch_offset < self._num_generation_batches:
+            if self.config.backend.weight_push_before_training and (
+                self.global_step == 0 or resumed_batch_offset < self._num_generation_batches
+            ):
                 self._update_rollout_weights()
             for batch_idx, scored in enumerate(self._iter_scored_batches()):
                 if scored.advantages is not None:
