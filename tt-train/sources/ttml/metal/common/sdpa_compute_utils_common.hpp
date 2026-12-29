@@ -91,10 +91,19 @@ inline void sdpa_exp_21f_tti() {
 }
 
 // Blackhole exp body: exp(x) over ITERATIONS SFPU lanes, the scale pre-folded into LREG12 by
-// sdpa_calculate_exponential_face_init.
+// sdpa_calculate_exponential_face_init. Only the truncating variant needs the copy above; every other caller
+// (SDPA backward, cross-entropy) uses the shared kernel.
 template <int ITERATIONS, bool TRUNC_TF32, bool is_fp32_dest_acc_en>
 void sdpa_calculate_exponential_face() {
-    sdpa_exp_21f_tti<ITERATIONS, /* C0_ONE */ false, TRUNC_TF32, is_fp32_dest_acc_en>();
+    if constexpr (TRUNC_TF32) {
+        sdpa_exp_21f_tti<ITERATIONS, /* C0_ONE */ false, /* TRUNC_TF32 */ true, is_fp32_dest_acc_en>();
+    } else {
+        ckernel::sfpu::_sfpu_exp_21f_bf16_tti_<
+            /* SCALE_EN */ false,
+            is_fp32_dest_acc_en,
+            /* CLAMP_NEGATIVE */ false,
+            ITERATIONS>(/* unused scale */ 0);
+    }
 }
 
 // Loads LREG12 = (SCALE_EN ? scale : 1) * (1/ln2), and LREG13 = c2.
