@@ -129,7 +129,7 @@ def _chunk_nlog_probs(
     logits = lm_head(h_chunk)
     if temperature > 0 and temperature != 1.0:
         logits = logits * (1.0 / temperature)
-    nlog = ttml.ops.loss.cross_entropy_loss(logits, targets_chunk, ttml.ops.ReduceType.NONE)
+    nlog = ttml.parallel.cross_entropy_loss(logits, targets_chunk, ttml.ops.ReduceType.NONE)
     return ttml.ops.reshape.reshape(nlog, [b_local, c_len])
 
 
@@ -172,7 +172,12 @@ def chunked_ref_nlog_probs(
 
     ctx_mode = run_mode(model, RunMode.EVAL) if hasattr(model, "get_run_mode") else None
     with no_grad():
-        if use_disable_adapters and hasattr(model, "disable_adapters"):
+        if use_disable_adapters and not hasattr(model, "disable_adapters"):
+            raise ValueError(
+                "chunked_ref_nlog_probs: use_disable_adapters=True but model has no disable_adapters(); "
+                "pass a ref_model or a LoRA model"
+            )
+        if use_disable_adapters:
             if ctx_mode is not None:
                 with ctx_mode, model.disable_adapters():
                     _run()
@@ -217,6 +222,10 @@ def chunked_grpo_loss_and_backward(
     num_shards = trainer._batch_layout.num_shards
     ddp_world_size = trainer._batch_layout.grad_sync_world_size
     cfg = trainer.config
+    if cfg.kl_coef > 0.0 and ref_np is None:
+        raise ValueError("kl_coef > 0 requires ref_np")
+    if cfg.loss_type == "token_mean" and step_total_tokens is None:
+        raise ValueError("loss_type='token_mean' requires step_total_tokens")
     lm_head = _unwrap_lm_head(trainer.model)
 
     hidden, x_t, b_local = _model_hidden_states(trainer.model, inputs, mapper=mapper)
@@ -224,7 +233,7 @@ def chunked_grpo_loss_and_backward(
     # Pre-compute per-completion denominator once on host so every chunk uses the exact full-sequence token count!
     if cfg.loss_type == "token_mean":
         per_token_scale_np = mask_np.astype(np.float32)
-        global_denom = max(float(step_total_tokens if step_total_tokens is not None else 1.0), 1.0)
+        global_denom = max(float(step_total_tokens), 1.0)
     else:
         tokens_per_comp = np.maximum(mask_np.sum(axis=1, keepdims=True), 1.0).astype(np.float32)
         per_token_scale_np = (mask_np / tokens_per_comp).astype(np.float32)
@@ -291,20 +300,23 @@ def chunked_grpo_loss_and_backward(
             if not _cap:
                 _cap.append(nlog_new.to_numpy(ttnn.DataType.FLOAT32, composer=composer))
 
-            ratio = ttml.ops.unary.exp(_old - nlog_new)
+            # Clamp before exp so a ratio-masked off-policy token cannot produce inf * 0 = NaN.
+            log_ratio = ttml.ops.unary.clip(_old - nlog_new, -20.0, 20.0)
+            ratio = ttml.ops.unary.exp(log_ratio)
             clipped_ratio = ttml.ops.unary.clip(ratio, 1.0 - cfg.epsilon, 1.0 + hi)
             surr = ttml.ops.binary.min(ratio * adv_ttml, clipped_ratio * adv_ttml)
 
-            per_token_obj = surr
+            kl_term = None
             if _ref is not None and cfg.kl_coef > 0.0:
                 log_ref_over_new = ttml.ops.unary.clip(nlog_new - _ref, -20.0, 20.0)
                 ones = ttml.autograd.create_tensor(
                     ttml.core.ones_like(log_ref_over_new.get_value()), requires_grad=False
                 )
                 kl = ttml.ops.unary.exp(log_ref_over_new) - log_ref_over_new - ones
-                per_token_obj = surr - (kl * float(cfg.kl_coef))
+                kl_term = kl * float(cfg.kl_coef)
 
-            eff_scale_val = _scale.get_value()
+            base_scale_val = _scale.get_value()
+            eff_scale_val = base_scale_val
             if cfg.ratio_mask_min is not None or cfg.ratio_mask_max is not None:
                 ratio_val = ratio.get_value()
                 in_bounds = None
@@ -319,8 +331,12 @@ def chunked_grpo_loss_and_backward(
                     in_bounds = ttnn.typecast(in_bounds, eff_scale_val.dtype)
                 eff_scale_val = ttnn.multiply(eff_scale_val, in_bounds)
 
-            weight_tt = ttml.autograd.create_tensor(eff_scale_val, requires_grad=False)
-            weighted_4d = ttml.ops.reshape.reshape(per_token_obj * weight_tt, [1, 1, b_local, _c_len])
+            surr_weight = ttml.autograd.create_tensor(eff_scale_val, requires_grad=False)
+            weighted = surr * surr_weight
+            if kl_term is not None:
+                kl_weight = ttml.autograd.create_tensor(base_scale_val, requires_grad=False)
+                weighted = weighted - kl_term * kl_weight
+            weighted_4d = ttml.ops.reshape.reshape(weighted, [1, 1, b_local, _c_len])
             return ttml.ops.unary.mean(weighted_4d) * (-float(b_local) * float(_c_len) / per_device_denom)
 
         chunk_loss = _recompute(_chunk_loss_fn, h_c)
