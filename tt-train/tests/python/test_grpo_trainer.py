@@ -2713,12 +2713,18 @@ def test_grpo_config_loss_term_defaults_and_validation(expect_error):
 
     for bad_overrides, pattern in (
         ({"epsilon": -0.1}, "'epsilon' must be >= 0.0"),
+        ({"epsilon": 1.0}, "'epsilon' must be >= 0.0"),
+        ({"epsilon": float("nan")}, "'epsilon' must be >= 0.0"),
+        ({"epsilon": True}, "'epsilon' must be >= 0.0"),
         ({"epsilon_high": -0.05}, "'epsilon_high' must be >= 0.0"),
+        ({"epsilon_high": float("inf")}, "'epsilon_high' must be >= 0.0"),
         ({"loss_type": "unknown"}, "'loss_type' must be one of"),
         ({"kl_coef": -0.01}, "'kl_coef' must be >= 0.0"),
+        ({"kl_coef": float("nan")}, "'kl_coef' must be >= 0.0"),
         ({"ratio_mask_min": 0.0}, "'ratio_mask_min' must be > 0.0"),
         ({"ratio_mask_max": -1.0}, "'ratio_mask_max' must be > 0.0"),
         ({"ratio_mask_min": 2.0, "ratio_mask_max": 0.5}, "'ratio_mask_min'"),
+        ({"ratio_mask_min": 1.0, "ratio_mask_max": 1.0}, "'ratio_mask_min'"),
     ):
         with expect_error(ValueError, pattern):
             GRPOConfig(**{**_HOST_GRPO_CONFIG, **bad_overrides})
@@ -2975,16 +2981,16 @@ def _torch_reference_grpo_loss(
     mask = torch.tensor(mask_np, dtype=torch.float32)
     adv = torch.tensor(adv_np[:, None], dtype=torch.float32)
 
-    ratio = torch.exp(nlog_old - nlog_new)
+    log_ratio = torch.clamp(nlog_old - nlog_new, -20.0, 20.0)
+    ratio = torch.exp(log_ratio)
     clipped = torch.clamp(ratio, 1.0 - eps, 1.0 + hi)
     surr = torch.minimum(ratio * adv, clipped * adv)
 
-    obj = surr
+    kl_term = None
     if kl_coef > 0.0 and ref_np is not None:
         nlog_ref = torch.tensor(ref_np, dtype=torch.float32)
         d = torch.clamp(nlog_new - nlog_ref, -20.0, 20.0)
-        kl = torch.exp(d) - d - 1.0
-        obj = surr - kl_coef * kl
+        kl_term = kl_coef * (torch.exp(d) - d - 1.0)
 
     eff_mask = mask.clone()
     with torch.no_grad():
@@ -2995,13 +3001,18 @@ def _torch_reference_grpo_loss(
 
     if loss_type == "token_mean":
         denom = max(float(step_total_tokens if step_total_tokens is not None else 1.0), 1.0)
-        weight = eff_mask
+        surr_weight = eff_mask
+        kl_weight = mask
     else:
         tokens_per_comp = torch.clamp(mask.sum(dim=1, keepdim=True), min=1.0)
-        weight = eff_mask / tokens_per_comp
+        surr_weight = eff_mask / tokens_per_comp
+        kl_weight = mask / tokens_per_comp
         denom = float(completions_batch_len)
 
-    loss = -(obj * weight).sum() / denom
+    weighted = surr * surr_weight
+    if kl_term is not None:
+        weighted = weighted - kl_term * kl_weight
+    loss = -weighted.sum() / denom
     loss.backward()
     return float(loss.item()), nlog_new.grad.detach().numpy()
 
@@ -3011,16 +3022,16 @@ def _torch_reference_grpo_loss(
     "case_name,loss_kwargs",
     [
         ("asymmetric_clip", {"eps_high": 0.28}),
-        ("token_mean", {"loss_type": "token_mean", "step_total_tokens": 12.0}),
-        ("kl_penalty", {"kl_coef": 0.01}),
+        ("token_mean", {"loss_type": "token_mean", "step_total_tokens": 16.0}),
+        ("kl_penalty", {"kl_coef": 0.2}),
         ("ratio_mask", {"ratio_mask_min": 0.5, "ratio_mask_max": 2.0}),
         (
             "full_recipe",
             {
                 "eps_high": 0.28,
                 "loss_type": "token_mean",
-                "step_total_tokens": 12.0,
-                "kl_coef": 0.01,
+                "step_total_tokens": 16.0,
+                "kl_coef": 0.2,
                 "ratio_mask_min": 0.5,
                 "ratio_mask_max": 2.0,
             },
@@ -3030,10 +3041,10 @@ def _torch_reference_grpo_loss(
 def test_compute_grpo_loss_device_matches_torch_reference(case_name, loss_kwargs):
     """Device parity test on TT hardware for all #69968 loss terms and their backward gradients."""
     B, Tp = 2, 32
-    # Carefully chosen ratios spanning <0.5, [0.5, 0.8), [0.8, 1.2), (1.2, 1.28), (1.28, 2.0), >2.0
-    # so every regime (ratio mask, asymmetric clip, unclipped, KL) is exercised simultaneously.
+    # Unequal row lengths (6 tokens on row 0, 4 on row 1) ensure token_mean != per_completion,
+    # and target ratios span <0.5, [0.5, 0.8), [0.8, 1.2), (1.2, 1.28), (1.28, 2.0), >2.0.
     target_ratios_row0 = [0.40, 0.70, 1.00, 1.24, 1.35, 2.40]
-    target_ratios_row1 = [0.35, 0.75, 0.95, 1.25, 1.50, 2.20]
+    target_ratios_row1 = [0.35, 0.75, 1.25, 2.20]
     old_np = np.zeros((B, Tp), dtype=np.float32)
     new_np = np.zeros((B, Tp), dtype=np.float32)
     ref_np = np.zeros((B, Tp), dtype=np.float32)
@@ -3090,9 +3101,66 @@ def test_compute_grpo_loss_device_matches_torch_reference(case_name, loss_kwargs
 
     assert actual_loss == pytest.approx(ref_loss, rel=2e-2, abs=1e-2), f"{case_name}: loss mismatch"
     np.testing.assert_allclose(actual_grad, ref_grad, rtol=3e-2, atol=2e-3, err_msg=f"{case_name}: grad mismatch")
-    # Explicitly verify exact zero gradient on ratio-masked tokens (col 0: <0.5, col 5: >2.0) and pad tokens (col 6+).
-    if loss_kwargs.get("ratio_mask_min") is not None:
-        np.testing.assert_array_equal(actual_grad[:, 0], 0.0)
-    if loss_kwargs.get("ratio_mask_max") is not None:
-        np.testing.assert_array_equal(actual_grad[:, 5], 0.0)
-    np.testing.assert_array_equal(actual_grad[:, 6:], 0.0)
+    # Ratio-masked positions (row0 cols 0,5; row1 cols 0,3) get exact 0.0 grad when KL is off,
+    # and retain the KL-to-base gradient when KL is enabled.
+    if not use_kl:
+        if loss_kwargs.get("ratio_mask_min") is not None:
+            assert float(actual_grad[0, 0]) == 0.0
+            assert float(actual_grad[1, 0]) == 0.0
+        if loss_kwargs.get("ratio_mask_max") is not None:
+            assert float(actual_grad[0, 5]) == 0.0
+            assert float(actual_grad[1, 3]) == 0.0
+    elif loss_kwargs.get("ratio_mask_min") is not None:
+        assert abs(float(actual_grad[0, 0])) > 0.0
+        assert abs(float(actual_grad[0, 5])) > 0.0
+    np.testing.assert_array_equal(actual_grad[0, 6:], 0.0)
+    np.testing.assert_array_equal(actual_grad[1, 4:], 0.0)
+
+
+@pytest.mark.requires_device
+def test_compute_grpo_loss_extreme_off_policy_ratio_stays_finite_and_validates_inputs(expect_error):
+    """Extreme off-policy log-ratios (old - new = 100) must not produce inf * 0 = NaN under ratio_mask."""
+    B, Tp = 1, 32
+    old_np = np.zeros((B, Tp), dtype=np.float32)
+    new_np = np.zeros((B, Tp), dtype=np.float32)
+    mask_np = np.zeros((B, Tp), dtype=np.float32)
+    old_np[0, 0] = 100.0
+    new_np[0, 0] = 0.0  # log_ratio = 100 -> exp(100) would overflow BF16 without clamping
+    old_np[0, 1] = 2.0
+    new_np[0, 1] = 2.0
+    mask_np[0, :2] = 1.0
+    adv_np = np.array([1.0], dtype=np.float32)
+
+    nlog_old = ttml.autograd.Tensor.from_numpy(old_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
+    nlog_old.set_requires_grad(False)
+    nlog_new = ttml.autograd.Tensor.from_numpy(new_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
+    nlog_new.set_requires_grad(True)
+    mask = ttml.autograd.Tensor.from_numpy(mask_np, ttnn.Layout.ROW_MAJOR, ttnn.DataType.BFLOAT16)
+    mask.set_requires_grad(False)
+    adv_val = grpo_trainer_module.upload_micro_advantages(adv_np, None, 1)
+    adv_ttml = ttml.autograd.create_tensor(adv_val, requires_grad=False)
+
+    trainer_stub = object.__new__(GRPOTrainer)
+    with expect_error(ValueError, "nlog_probs_ref"):
+        trainer_stub._compute_grpo_loss(nlog_old, nlog_new, mask, adv_ttml, B, 0.2, kl_coef=0.1)
+    with expect_error(ValueError, "step_total_tokens"):
+        trainer_stub._compute_grpo_loss(nlog_old, nlog_new, mask, adv_ttml, B, 0.2, loss_type="token_mean")
+
+    loss = trainer_stub._compute_grpo_loss(
+        nlog_old,
+        nlog_new,
+        mask,
+        adv_ttml,
+        B,
+        0.2,
+        ratio_mask_min=0.5,
+        ratio_mask_max=2.0,
+    )
+    loss.backward(retain_graph=False)
+    actual_loss = float(loss.to_numpy(ttnn.DataType.FLOAT32).reshape(-1)[0])
+    actual_grad = ttnn.to_torch(nlog_new.get_grad()).float().numpy()
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+
+    assert np.isfinite(actual_loss)
+    assert np.all(np.isfinite(actual_grad))
+    assert float(actual_grad[0, 0]) == 0.0

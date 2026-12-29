@@ -148,10 +148,15 @@ def setup_ttml_model(
 
     _reject_old_checkpoint_format(model_source)
     open_device(model_kind, device_config, num_command_queues)
+    # Under LoRA, base weights are frozen; omit master_dtype while building the base model so
+    # frozen base parameters stay in BF16, then apply full precision after LoraModel wrapping.
+    base_precision = precision
+    if peft_config is not None and isinstance(precision, dict) and "master_dtype" in precision:
+        base_precision = {k: v for k, v in precision.items() if k != "master_dtype"} or None
     if model_kind == "llama":
-        tt_model, tokenizer = _build_llama(transformer_config, device_config, model_source, precision)
+        tt_model, tokenizer = _build_llama(transformer_config, device_config, model_source, base_precision)
     else:
-        tt_model, tokenizer = _build_qwen3(transformer_config, device_config, model_source, precision)
+        tt_model, tokenizer = _build_qwen3(transformer_config, device_config, model_source, base_precision)
 
     if peft_config is not None:
         resolved_targets = resolve_lora_target_modules(model_kind, peft_config.target_modules)
@@ -530,6 +535,10 @@ def weights_hf_host_dict(model: Any) -> dict[str, torch.Tensor]:
         raise TypeError(f"weights_hf_host_dict currently supports ttml Llama models, got {type(model).__name__}")
 
     cfg = model.config
+    if getattr(cfg, "enable_tp", False):
+        raise NotImplementedError(
+            "weights_hf_host_dict does not support TP-sharded fused QKV/SwiGLU projections yet."
+        )
     tie = cfg.weight_tying == WeightTyingType.Enabled
     n_heads = int(cfg.num_attention_heads)
     n_kv = int(cfg.num_key_value_heads)
@@ -555,6 +564,10 @@ def weights_hf_host_dict(model: Any) -> dict[str, torch.Tensor]:
         t = _np_to_bf16_tensor(arr)
         if t.ndim == 4:
             t = t[0, 0]
+        if t.ndim != 2 or t.shape[0] < rows or t.shape[1] < cols:
+            raise RuntimeError(
+                f"Gathered parameter {name!r} has unexpected shape {tuple(t.shape)}, expected >= ({rows}, {cols})"
+            )
         return t[:rows, :cols].contiguous()
 
     def gather_1d(name: str, length: int) -> torch.Tensor:
