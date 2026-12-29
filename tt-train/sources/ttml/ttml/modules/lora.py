@@ -279,9 +279,9 @@ def merge_lora_weight(layer: AbstractModuleBase) -> ttnn.Tensor:
         a_val = ttnn.typecast(a_val, base_w.dtype)
     if b_val.dtype != base_w.dtype:
         b_val = ttnn.typecast(b_val, base_w.dtype)
-    delta = ttnn.matmul(b_val, a_val)
     if layer.scaling != 1.0:
-        delta = ttnn.multiply(delta, float(layer.scaling))
+        b_val = ttnn.multiply(b_val, float(layer.scaling))
+    delta = ttnn.matmul(b_val, a_val)
     return ttnn.add(base_w, delta)
 
 
@@ -392,13 +392,12 @@ class LoraModel(AbstractModuleBase):
                 layer._adapters_disabled = was_disabled
 
     def __getattr__(self, name: str) -> Any:
-        try:
-            return super().__getattr__(name)
-        except AttributeError:
-            model = self.__dict__.get("model")
-            if model is not None:
-                return getattr(model, name)
-            raise
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        model = self.__dict__.get("model")
+        if model is not None:
+            return getattr(model, name)
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
     @staticmethod
     def _unfreeze_trainable(model: AbstractModuleBase, trainable_modules: list[str]) -> None:

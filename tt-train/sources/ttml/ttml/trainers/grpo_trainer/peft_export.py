@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -305,12 +306,27 @@ def export_peft_adapter(
 
     base = model.model
 
-    # Forward-compatibility with ttml.formats.peft (PR #68104): delegate when both module and hf_spec exist.
+    # Forward-compatibility with ttml.formats.peft: delegate when both module and hf_spec exist.
     try:
         from ttml.formats import peft as ttml_peft  # type: ignore
 
         hf_spec = getattr(base, "hf_spec", None)
         if hf_spec is not None and hasattr(ttml_peft, "export_peft"):
+            if callable(hf_spec):
+                hf_spec = hf_spec(base.config, base.parameters())
+            np_dtype: Any = dtype
+            torch_dt = _to_torch_dtype(dtype)
+            if torch_dt == torch.float32:
+                np_dtype = np.float32
+            elif torch_dt == torch.float16:
+                np_dtype = np.float16
+            elif torch_dt == torch.bfloat16:
+                try:
+                    import ml_dtypes
+
+                    np_dtype = ml_dtypes.bfloat16
+                except ImportError:
+                    np_dtype = np.float32
             return ttml_peft.export_peft(
                 model,
                 hf_spec,
@@ -319,7 +335,7 @@ def export_peft_adapter(
                 use_rslora=bool(cfg.use_rslora),
                 lora_dropout=float(cfg.lora_dropout),
                 revision=revision,
-                dtype=dtype,
+                dtype=np_dtype,
             )
     except ImportError:
         pass
@@ -341,7 +357,17 @@ def export_peft_adapter(
 
     torch_dtype = _to_torch_dtype(dtype)
     torch_tensors = {k: torch.from_numpy(np.ascontiguousarray(v)).to(dtype=torch_dtype) for k, v in np_tensors.items()}
-    save_safetensors_torch(torch_tensors, str(out_path / ADAPTER_WEIGHTS_NAME))
+
+    # Atomic temp-file + os.replace writes so shared-filesystem serving readers never see torn adapters.
+    weights_fd, weights_tmp = tempfile.mkstemp(dir=out_path, prefix=".adapter_model_", suffix=".tmp")
+    os.close(weights_fd)
+    try:
+        save_safetensors_torch(torch_tensors, weights_tmp, metadata={"format": "pt"})
+        os.replace(weights_tmp, out_path / ADAPTER_WEIGHTS_NAME)
+    except BaseException:
+        if os.path.exists(weights_tmp):
+            os.unlink(weights_tmp)
+        raise
 
     adapter_cfg = build_adapter_config(
         cfg,
@@ -349,8 +375,15 @@ def export_peft_adapter(
         base_model_name_or_path,
         revision=revision,
     )
-    with open(out_path / ADAPTER_CONFIG_NAME, "w", encoding="utf-8") as f:
-        json.dump(adapter_cfg, f, indent=2)
-        f.write("\n")
+    cfg_fd, cfg_tmp = tempfile.mkstemp(dir=out_path, prefix=".adapter_config_", suffix=".tmp")
+    try:
+        with os.fdopen(cfg_fd, "w", encoding="utf-8") as f:
+            json.dump(adapter_cfg, f, indent=2)
+            f.write("\n")
+        os.replace(cfg_tmp, out_path / ADAPTER_CONFIG_NAME)
+    except BaseException:
+        if os.path.exists(cfg_tmp):
+            os.unlink(cfg_tmp)
+        raise
 
     return out_path

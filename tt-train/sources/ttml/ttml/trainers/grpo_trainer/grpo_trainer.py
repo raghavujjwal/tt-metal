@@ -2394,9 +2394,17 @@ class GRPOTrainer:
           4. ``optimizer.step()`` + ``zero_grad``.
           5. ``self._lr_scheduler.step()`` sets the next step's LR.
         """
-        trainable_params = (
-            _trainable_parameters(self.model) if isinstance(self.model, LoraModel) else self.model.parameters()
+        needs_params = (
+            self._batch_layout.fsdp_enabled
+            or self._batch_layout.ddp_context_enabled
+            or self._batch_layout.ddp_enabled
+            or self.config.use_clip_grad_norm
         )
+        trainable_params = None
+        if needs_params:
+            trainable_params = (
+                _trainable_parameters(self.model) if isinstance(self.model, LoraModel) else self.model.parameters()
+            )
         if self._batch_layout.fsdp_enabled:
             ttml.sync_gradients(trainable_params)
         elif self._batch_layout.ddp_context_enabled:

@@ -148,10 +148,15 @@ def setup_ttml_model(
 
     _reject_old_checkpoint_format(model_source)
     open_device(model_kind, device_config, num_command_queues)
+    # Under LoRA, base weights are frozen; omit master_dtype while building the base model so
+    # frozen base parameters stay in BF16, then apply full precision after LoraModel wrapping.
+    base_precision = precision
+    if peft_config is not None and isinstance(precision, dict) and "master_dtype" in precision:
+        base_precision = {k: v for k, v in precision.items() if k != "master_dtype"} or None
     if model_kind == "llama":
-        tt_model, tokenizer = _build_llama(transformer_config, device_config, model_source, precision)
+        tt_model, tokenizer = _build_llama(transformer_config, device_config, model_source, base_precision)
     else:
-        tt_model, tokenizer = _build_qwen3(transformer_config, device_config, model_source, precision)
+        tt_model, tokenizer = _build_qwen3(transformer_config, device_config, model_source, base_precision)
 
     if peft_config is not None:
         resolved_targets = resolve_lora_target_modules(model_kind, peft_config.target_modules)
