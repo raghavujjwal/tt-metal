@@ -23,6 +23,7 @@ class ScoredRolloutBatch:
     generation_time_s: float
     reward_time_s: float
     rollouts_dropped: int = 0
+    advantages: Optional[np.ndarray] = None
 
 
 class RolloutBatchSource(ABC):
@@ -104,6 +105,11 @@ def pad_loss_mask(completions: List[List[int]], token_masks: List[List[float]], 
 
 def encode_rollout(rollout: RolloutBatch) -> Dict[str, Any]:
     """JSON fields of a rollout: completions, their log-probs without the padding, and the weight version."""
+    if rollout.loss_mask is not None:
+        raise NotImplementedError(
+            "encode_rollout() does not serialize loss_mask over the MPI rollout wire protocol; "
+            "use HTTP rollout backends for masked multi-turn rollouts."
+        )
     return {
         "completions": [[int(t) for t in c] for c in rollout.completions],
         "logprobs": [rollout.logprobs[r, : len(c)].tolist() for r, c in enumerate(rollout.completions)],
@@ -209,6 +215,9 @@ class InProcessRolloutBatchSource(RolloutBatchSource):
                 num_generations=self._num_generations,
                 generation_time_s=generation_time_s,
             )
+        # A checkpoint taken on the last yielded batch still sees next_batch_idx == total.
+        # Reset only after that yield resumes, so a later epoch does not spin on an empty iterator.
+        self._next_batch_idx = 0
 
     def update_weights(self, model: Any, step: int) -> float:
         self.sampler.update_weights(None, version=step)

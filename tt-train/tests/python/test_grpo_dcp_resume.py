@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host and device tests for GRPO DCP checkpointing and exact resuming (#69969)."""
+"""Host and device tests for GRPO DCP checkpointing and exact resuming."""
 
 from __future__ import annotations
 
@@ -122,6 +122,8 @@ def test_grpo_config_checkpoint_format_and_resume_validation(expect_error):
         _cfg(resume_from_checkpoint=123)  # type: ignore[arg-type]
     with expect_error(ValueError, "resume_from_checkpoint"):
         _cfg(resume_from_checkpoint="   ")
+    with expect_error(ValueError, "checkpoint_format='dcp'"):
+        _cfg(checkpoint_format="legacy", resume_from_checkpoint="latest")
 
 
 def test_rollout_batch_source_state_dict_round_trip(expect_error):
@@ -334,7 +336,7 @@ def test_resolve_dcp_ranks_andy_67866_mpi_integration(expect_error):
         remote_rollout=RemoteRolloutConfig(mesh_shape=[1, 1], max_batch_size=4, max_seq_len=64),
     )
     assert resolve_dcp_ranks(mpi_cfg, fn_with_ranks) == [0]
-    with expect_error(RuntimeError, "#67866"):
+    with expect_error(RuntimeError, "ranks="):
         resolve_dcp_ranks(mpi_cfg, fn_without_ranks)
 
 

@@ -360,7 +360,7 @@ class GRPOConfig:
     # the policy. None means weight_sync_every.
     max_staleness: Optional[int] = None
     # Async rollout backends: scored batches buffered between the rollout producer and trainer.
-    rollout_queue_capacity: int = 2
+    rollout_queue_capacity: Optional[int] = None
     # The YAML's training_config.precision block (master_dtype, reduce_dtype) as a dict; get_grpo_config reads it from
     # there. The trainer applies it once, right after the model is built and before its weights or a trainer
     # checkpoint load, so fp32 master weights resume unrounded and the optimizer state follows the stored dtype.
@@ -413,28 +413,35 @@ class GRPOConfig:
                 f"got {type(self.peft_config).__name__}."
             )
 
-        if self.epsilon < 0.0:
-            raise ValueError(f"grpo_config: 'epsilon' must be >= 0.0 (got {self.epsilon}).")
-        if self.epsilon_high is not None and self.epsilon_high < 0.0:
-            raise ValueError(f"grpo_config: 'epsilon_high' must be >= 0.0 (got {self.epsilon_high}).")
+        def _is_finite_num(v: Any) -> bool:
+            return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+
+        if not _is_finite_num(self.epsilon) or not (0.0 <= float(self.epsilon) < 1.0):
+            raise ValueError(f"grpo_config: 'epsilon' must be >= 0.0 and < 1.0 and finite (got {self.epsilon!r}).")
+        if self.epsilon_high is not None and (not _is_finite_num(self.epsilon_high) or float(self.epsilon_high) < 0.0):
+            raise ValueError(f"grpo_config: 'epsilon_high' must be >= 0.0 and finite (got {self.epsilon_high!r}).")
         _allowed_loss_types = {"per_completion", "token_mean"}
         if not isinstance(self.loss_type, str) or self.loss_type not in _allowed_loss_types:
             raise ValueError(
                 f"grpo_config: 'loss_type' must be one of {sorted(_allowed_loss_types)} (got {self.loss_type!r})."
             )
-        if self.kl_coef < 0.0:
-            raise ValueError(f"grpo_config: 'kl_coef' must be >= 0.0 (got {self.kl_coef}).")
-        if self.ratio_mask_min is not None and self.ratio_mask_min <= 0.0:
-            raise ValueError(f"grpo_config: 'ratio_mask_min' must be > 0.0 (got {self.ratio_mask_min}).")
-        if self.ratio_mask_max is not None and self.ratio_mask_max <= 0.0:
-            raise ValueError(f"grpo_config: 'ratio_mask_max' must be > 0.0 (got {self.ratio_mask_max}).")
+        if not _is_finite_num(self.kl_coef) or float(self.kl_coef) < 0.0:
+            raise ValueError(f"grpo_config: 'kl_coef' must be >= 0.0 and finite (got {self.kl_coef!r}).")
+        if self.ratio_mask_min is not None and (
+            not _is_finite_num(self.ratio_mask_min) or float(self.ratio_mask_min) <= 0.0
+        ):
+            raise ValueError(f"grpo_config: 'ratio_mask_min' must be > 0.0 and finite (got {self.ratio_mask_min!r}).")
+        if self.ratio_mask_max is not None and (
+            not _is_finite_num(self.ratio_mask_max) or float(self.ratio_mask_max) <= 0.0
+        ):
+            raise ValueError(f"grpo_config: 'ratio_mask_max' must be > 0.0 and finite (got {self.ratio_mask_max!r}).")
         if (
             self.ratio_mask_min is not None
             and self.ratio_mask_max is not None
-            and self.ratio_mask_min > self.ratio_mask_max
+            and float(self.ratio_mask_min) >= float(self.ratio_mask_max)
         ):
             raise ValueError(
-                f"grpo_config: 'ratio_mask_min' ({self.ratio_mask_min}) must be <= "
+                f"grpo_config: 'ratio_mask_min' ({self.ratio_mask_min}) must be < "
                 f"'ratio_mask_max' ({self.ratio_mask_max})."
             )
 
@@ -444,13 +451,21 @@ class GRPOConfig:
                 f"grpo_config: 'checkpoint_format' must be one of {sorted(_allowed_ckpt_formats)} "
                 f"(got {self.checkpoint_format!r})."
             )
-        if self.resume_from_checkpoint is not None and not isinstance(self.resume_from_checkpoint, str):
-            raise TypeError(
-                f"grpo_config: 'resume_from_checkpoint' must be a str or None, "
-                f"got {type(self.resume_from_checkpoint).__name__}."
-            )
-        if self.resume_from_checkpoint is not None and not self.resume_from_checkpoint.strip():
-            raise ValueError("grpo_config: 'resume_from_checkpoint' must be a non-empty path or 'latest'.")
+        if self.resume_from_checkpoint is not None:
+            if not isinstance(self.resume_from_checkpoint, str):
+                raise TypeError(
+                    f"grpo_config: 'resume_from_checkpoint' must be a str or None, "
+                    f"got {type(self.resume_from_checkpoint).__name__}."
+                )
+            stripped_resume = self.resume_from_checkpoint.strip()
+            if not stripped_resume:
+                raise ValueError("grpo_config: 'resume_from_checkpoint' must be a non-empty path or 'latest'.")
+            self.resume_from_checkpoint = stripped_resume
+            if self.checkpoint_format != "dcp":
+                raise ValueError(
+                    "grpo_config: 'resume_from_checkpoint' requires checkpoint_format='dcp' "
+                    f"(got checkpoint_format={self.checkpoint_format!r})."
+                )
         if self.loss_chunk_size is not None:
             if (
                 not isinstance(self.loss_chunk_size, int)
@@ -541,7 +556,7 @@ class GRPOConfig:
             self.max_staleness = self.weight_sync_every
         if self.max_staleness < 0:
             raise ValueError(f"grpo_config: 'max_staleness' must be >= 0 (got {self.max_staleness}).")
-        if (
+        if self.rollout_queue_capacity is not None and (
             isinstance(self.rollout_queue_capacity, bool)
             or not isinstance(self.rollout_queue_capacity, int)
             or self.rollout_queue_capacity < 1
@@ -623,7 +638,7 @@ class GRPOConfig:
                     raise ValueError(
                         f"remote_rollout_config: 'rollout_queue_capacity' must be an int >= 1 (got {legacy_cap!r})."
                     )
-                if self.rollout_queue_capacity != 2 and self.rollout_queue_capacity != legacy_cap:
+                if self.rollout_queue_capacity is not None and self.rollout_queue_capacity != legacy_cap:
                     raise ValueError(
                         "grpo_config: both 'remote_rollout_config.rollout_queue_capacity' (deprecated) and "
                         f"'grpo_config.rollout_queue_capacity' are set with different values ({legacy_cap} vs "
@@ -634,6 +649,9 @@ class GRPOConfig:
                     "set 'rollout_queue_capacity' under training_config.grpo_config instead."
                 )
                 self.rollout_queue_capacity = legacy_cap
+
+        if self.rollout_queue_capacity is None:
+            self.rollout_queue_capacity = 2
 
         if self.top_k is not None:
             if isinstance(self.top_k, bool) or not isinstance(self.top_k, int) or (self.top_k != -1 and self.top_k < 1):
@@ -898,11 +916,38 @@ class GRPOMonitor(TrainerCallback):
 
         if self._csv_path is not None:
             os.makedirs(self._output_dir, exist_ok=True)
-            if getattr(trainer, "global_step", 0) > 0 and os.path.isfile(self._csv_path):
+            resumed_step = int(getattr(trainer, "global_step", 0) or 0)
+            if resumed_step > 0 and os.path.isfile(self._csv_path):
                 with open(self._csv_path, mode="r", newline="") as f:
-                    header_row = next(csv.reader(f), None)
-                if header_row:
+                    rows = list(csv.reader(f))
+                if rows:
+                    header_row = rows[0]
                     self._columns = list(header_row)
+                    step_idx = header_row.index("step") if "step" in header_row else None
+                    if step_idx is not None:
+                        kept = [header_row]
+                        truncated = False
+                        for r in rows[1:]:
+                            if step_idx < len(r):
+                                try:
+                                    if int(float(r[step_idx])) > resumed_step:
+                                        truncated = True
+                                        continue
+                                except ValueError:
+                                    pass
+                            kept.append(r)
+                        if truncated:
+                            tmp_fd, tmp_path = tempfile.mkstemp(
+                                dir=self._output_dir, prefix=".grpo_metrics_", suffix=".tmp"
+                            )
+                            try:
+                                with os.fdopen(tmp_fd, mode="w", newline="") as out_f:
+                                    csv.writer(out_f).writerows(kept)
+                                os.replace(tmp_path, self._csv_path)
+                            except BaseException:
+                                if os.path.exists(tmp_path):
+                                    os.unlink(tmp_path)
+                                raise
 
         if self._report_to == "wandb":
             self._start_wandb(trainer)
@@ -1351,12 +1396,14 @@ def clipping_stats(
     ``eps_high`` defaults to ``eps`` (symmetric clipping).
     """
     hi = float(eps if eps_high is None else eps_high)
-    log_ratio = old_np - new_np
-    ratio = np.exp(log_ratio)
-    adv = adv_np[:, None]
-    clipped = ((ratio > 1.0 + hi) & (adv > 0)) | ((ratio < 1.0 - eps) & (adv < 0))
     tokens = mask_np > 0
-    return np.abs(log_ratio[tokens]), clipped[tokens]
+    if not np.any(tokens):
+        return np.empty(0, dtype=np.float32), np.empty(0, dtype=bool)
+    log_ratio = old_np[tokens] - new_np[tokens]
+    ratio = np.exp(np.clip(log_ratio, -80.0, 80.0))
+    adv = np.broadcast_to(adv_np[:, None], mask_np.shape)[tokens]
+    clipped = ((ratio > 1.0 + hi) & (adv > 0)) | ((ratio < 1.0 - eps) & (adv < 0))
+    return np.abs(log_ratio), clipped
 
 
 def ratio_mask_stats(
@@ -1371,7 +1418,7 @@ def ratio_mask_stats(
     tokens = mask_np > 0
     if ratio_mask_min is None and ratio_mask_max is None:
         return np.zeros(int(tokens.sum()), dtype=bool)
-    ratio = np.exp(old_np[tokens] - new_np[tokens])
+    ratio = np.exp(np.clip(old_np[tokens] - new_np[tokens], -80.0, 80.0))
     masked = np.zeros_like(ratio, dtype=bool)
     if ratio_mask_min is not None:
         masked |= ratio < float(ratio_mask_min)
@@ -1546,11 +1593,14 @@ def _validate_http_worker_info(
     model_source: str,
     timeout_s: float,
     max_completion_length: Optional[int] = None,
+    expected_model_name: Optional[str] = None,
 ) -> None:
     """Best-effort startup check against ``GET /get_server_info`` (with OpenAI ``GET /v1/models`` fallback)."""
     from .remote_rollout.http_client import http_json
+    from .remote_rollout.http_rollout_codec import service_root_url
 
-    base = url.rstrip("/")
+    base = service_root_url(url)
+    expected_model = expected_model_name or model_source
     req_timeout = min(float(timeout_s), 10.0)
     info: Optional[Dict[str, Any]] = None
     try:
@@ -1579,11 +1629,11 @@ def _validate_http_worker_info(
                 )
         worker_model = info.get("model_path") or info.get("model")
         if isinstance(worker_model, str):
-            _check_worker_model_match(url, worker_model, model_source)
+            _check_worker_model_match(url, worker_model, expected_model)
         return
 
     # OpenAI-compatible fallback: check GET /v1/models for model identity.
-    models_url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+    models_url = f"{base}/v1/models"
     try:
         models_resp = http_json(models_url, method="GET", timeout_s=req_timeout, strict_json=True)
     except RuntimeError as exc:
@@ -1594,11 +1644,11 @@ def _validate_http_worker_info(
     data = models_resp.get("data")
     if isinstance(data, list) and data:
         model_ids = [item.get("id") for item in data if isinstance(item, dict) and isinstance(item.get("id"), str)]
-        if model_ids and all(_normalize_model_ref(mid) != _normalize_model_ref(model_source) for mid in model_ids):
-            if not _is_local_checkpoint_dir(model_source):
+        if model_ids and all(_normalize_model_ref(mid) != _normalize_model_ref(expected_model) for mid in model_ids):
+            if expected_model_name is not None or not _is_local_checkpoint_dir(expected_model):
                 raise ValueError(
                     f"Rollout worker model mismatch at {url}: /v1/models reports {model_ids!r}, "
-                    f"trainer has {model_source!r}."
+                    f"trainer expects {expected_model!r}."
                 )
 
 
@@ -1800,6 +1850,11 @@ class GRPOTrainer:
                 if sender_factory is not None:
                     sender = sender_factory(self.model, mesh_device)
                 else:
+                    if getattr(self._device_config, "enable_fsdp", False):
+                        raise ValueError(
+                            f"GRPOTrainer: rollout_backend={cfg.rollout_backend!r} with the default "
+                            "DisaggregatedWeightSender does not support FSDP; supply a custom weight_sender_factory."
+                        )
                     os.makedirs(os.path.dirname(os.path.abspath(hc.weight_table_path)), exist_ok=True)
                     template_weights = weights_ref_hf_dict(self.model)
                     try:
@@ -1830,9 +1885,11 @@ class GRPOTrainer:
                             if os.path.exists(tmp_path):
                                 os.unlink(tmp_path)
                             raise
+                    from .remote_rollout.http_rollout_codec import service_root_url
+
                     sender.wait_ready(timeout_s=hc.ready_timeout_s)
                     wait_for_worker_ready(hc.worker_url, timeout_s=hc.ready_timeout_s)
-                    if hc.control_url and hc.control_url.rstrip("/") != hc.worker_url.rstrip("/"):
+                    if hc.control_url and service_root_url(hc.control_url) != service_root_url(hc.worker_url):
                         wait_for_worker_ready(hc.control_url, timeout_s=hc.ready_timeout_s)
                     if hc.agent_orchestrator_url:
                         wait_for_worker_ready(hc.agent_orchestrator_url, timeout_s=hc.ready_timeout_s)
@@ -1842,6 +1899,7 @@ class GRPOTrainer:
                         model_source=self.model_source,
                         timeout_s=hc.ready_timeout_s,
                         max_completion_length=cfg.max_completion_length,
+                        expected_model_name=hc.model_name,
                     )
                     return HttpRolloutClient(
                         worker_url=hc.worker_url,
@@ -1853,7 +1911,7 @@ class GRPOTrainer:
                         top_k=cfg.top_k if cfg.top_k is not None else _DEFAULT_REMOTE_TOP_K,
                         top_p=cfg.top_p if cfg.top_p is not None else _DEFAULT_REMOTE_TOP_P,
                         protocol=hc.protocol,
-                        model_name=hc.model_name,
+                        model_name=hc.model_name or self.model_source,
                         agent_orchestrator_url=hc.agent_orchestrator_url,
                         env_id=hc.env_id,
                         max_turns=hc.max_turns,
@@ -2005,21 +2063,28 @@ class GRPOTrainer:
         denominator (``global_denom / ddp_world_size``) keeps gradients invariant
         to device count.
         """
+        if kl_coef > 0.0 and nlog_probs_ref is None:
+            raise ValueError("kl_coef > 0 requires nlog_probs_ref")
+        if loss_type == "token_mean" and step_total_tokens is None:
+            raise ValueError("loss_type='token_mean' requires step_total_tokens")
+
         B_local, Tp = nlog_probs_old.shape()
         hi = float(eps if eps_high is None else eps_high)
-        ratio = ttml.ops.unary.exp(nlog_probs_old - nlog_probs_new)
+        # Clamp before exp so a ratio-masked off-policy token cannot produce inf * 0 = NaN.
+        log_ratio = ttml.ops.unary.clip(nlog_probs_old - nlog_probs_new, -20.0, 20.0)
+        ratio = ttml.ops.unary.exp(log_ratio)
         clipped_ratio = ttml.ops.unary.clip(ratio, 1.0 - eps, 1.0 + hi)
 
         surr1 = ratio * adv_ttml
         surr2 = clipped_ratio * adv_ttml
         surr = ttml.ops.binary.min(surr1, surr2)
 
-        per_token_obj = surr
+        kl_term = None
         if kl_coef > 0.0 and nlog_probs_ref is not None:
             log_ref_over_new = ttml.ops.unary.clip(nlog_probs_new - nlog_probs_ref, -20.0, 20.0)
             ones = ttml.autograd.create_tensor(ttml.core.ones_like(log_ref_over_new.get_value()), requires_grad=False)
             kl = ttml.ops.unary.exp(log_ref_over_new) - log_ref_over_new - ones
-            per_token_obj = surr - (kl * float(kl_coef))
+            kl_term = kl * float(kl_coef)
 
         mask_val = mask.get_value()
         effective_mask_val = mask_val
@@ -2038,17 +2103,22 @@ class GRPOTrainer:
             effective_mask_val = ttnn.multiply(mask_val, in_bounds)
 
         if loss_type == "token_mean":
-            global_denom = max(float(step_total_tokens if step_total_tokens is not None else 1.0), 1.0)
-            weight_tt = ttml.autograd.create_tensor(effective_mask_val, requires_grad=False)
+            global_denom = max(float(step_total_tokens), 1.0)
+            surr_weight = ttml.autograd.create_tensor(effective_mask_val, requires_grad=False)
+            kl_weight = ttml.autograd.create_tensor(mask_val, requires_grad=False)
         else:
-            # Per-completion normalised weight: w[i,t] = eff_mask[i,t] / max(sum_t(mask[i,t]), 1)
+            # Per-completion normalised weight: w[i,t] = mask[i,t] / max(sum_t(mask[i,t]), 1).
+            # The ratio mask zeros the surrogate only. KL-to-base still uses the loss mask.
             tokens_per_completion = ttnn.maximum(ttnn.sum(mask_val, dim=1, keepdim=True), 1.0)
-            weight_tt = ttml.autograd.create_tensor(
+            surr_weight = ttml.autograd.create_tensor(
                 ttnn.div(effective_mask_val, tokens_per_completion), requires_grad=False
             )
+            kl_weight = ttml.autograd.create_tensor(ttnn.div(mask_val, tokens_per_completion), requires_grad=False)
             global_denom = float(completions_batch_len)
 
-        weighted_obj = per_token_obj * weight_tt
+        weighted_obj = surr * surr_weight
+        if kl_term is not None:
+            weighted_obj = weighted_obj - kl_term * kl_weight
         weighted_obj_4d = ttml.ops.reshape.reshape(weighted_obj, [1, 1, B_local, Tp])
         per_device_denom = global_denom / ddp_world_size
         return ttml.ops.unary.mean(weighted_obj_4d) * (-float(B_local) * float(Tp) / per_device_denom)
@@ -2106,6 +2176,8 @@ class GRPOTrainer:
         if not resume_spec:
             return
         if resume_spec == "latest":
+            if not str(self.config.output_dir or "").strip():
+                raise ValueError("GRPOTrainer: resume_from_checkpoint='latest' requires a non-empty output_dir.")
             ckpt_path = find_latest_grpo_checkpoint(self.config.output_dir)
             if ckpt_path is None:
                 logging.info(
@@ -2309,6 +2381,9 @@ class GRPOTrainer:
             loss_mask_rows = batch.loss_mask[rows] if batch.loss_mask is not None else None
             inputs, targets, mask_np, Tp = layout_microbatch(p, c, self._pad_token, loss_mask_rows=loss_mask_rows)
             old_np = place_old_nlog_probs(p, c, batch.logprobs[rows], Tp)
+            # Zero masked-out positions so sentinel logprobs (e.g. NaN/-inf on tool output tokens)
+            # cannot poison BF16 autograd (0 * NaN == NaN) or clipping_stats.
+            old_np = np.where(mask_np > 0, old_np, np.float32(0.0))
             if cfg.loss_chunk_size is not None:
                 ref_np = None
                 if cfg.kl_coef > 0.0:
@@ -2480,9 +2555,17 @@ class GRPOTrainer:
           4. ``optimizer.step()`` + ``zero_grad``.
           5. ``self._lr_scheduler.step()`` sets the next step's LR.
         """
-        trainable_params = (
-            _trainable_parameters(self.model) if isinstance(self.model, LoraModel) else self.model.parameters()
+        needs_params = (
+            self._batch_layout.fsdp_enabled
+            or self._batch_layout.ddp_context_enabled
+            or self._batch_layout.ddp_enabled
+            or self.config.use_clip_grad_norm
         )
+        trainable_params = None
+        if needs_params:
+            trainable_params = (
+                _trainable_parameters(self.model) if isinstance(self.model, LoraModel) else self.model.parameters()
+            )
         if self._batch_layout.fsdp_enabled:
             ttml.sync_gradients(trainable_params)
         elif self._batch_layout.ddp_context_enabled:
@@ -2608,10 +2691,23 @@ class GRPOTrainer:
             for cb in self.callbacks:
                 cb.on_train_begin(self)
             resumed_batch_offset = self.global_step // self.config.num_iterations
-            if self.config.backend.weight_push_before_training and resumed_batch_offset < self._num_generation_batches:
+            if self.config.backend.weight_push_before_training and (
+                self.global_step == 0 or resumed_batch_offset < self._num_generation_batches
+            ):
                 self._update_rollout_weights()
             for batch_idx, scored in enumerate(self._iter_scored_batches()):
-                advantages_np = self._compute_advantages(scored.rewards)
+                if scored.advantages is not None:
+                    advantages_np = np.asarray(scored.advantages, dtype=np.float32)
+                    expected_shape = (len(scored.rollout.completions),)
+                    if advantages_np.shape != expected_shape or advantages_np.shape != scored.rewards.shape:
+                        raise ValueError(
+                            f"Precomputed advantages shape {advantages_np.shape} does not match "
+                            f"completions {expected_shape} / rewards {scored.rewards.shape}"
+                        )
+                    if not np.all(np.isfinite(advantages_np)):
+                        raise ValueError("Precomputed advantages must be finite")
+                else:
+                    advantages_np = self._compute_advantages(scored.rewards)
                 batch_metrics = dict(self.metrics)
                 for mini_epoch in range(self.config.num_iterations):
                     if mini_epoch > 0:

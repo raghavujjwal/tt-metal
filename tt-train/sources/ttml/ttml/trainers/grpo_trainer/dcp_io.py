@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Distributed checkpointing (DCP) save/resume helpers for GRPOTrainer (#69969).
+"""Distributed checkpointing (DCP) save/resume helpers for GRPOTrainer.
 
 Wraps ``ttml.distributed_checkpointing`` to save and restore:
   * policy model weights (or adapter weights only when LoRA + ``trainable_only``)
@@ -11,10 +11,9 @@ Wraps ``ttml.distributed_checkpointing`` to save and restore:
   * rollout prompt-batch cursor (via ``dataloader.get_state_dict`` / ``set_state_dict``)
   * all 5 RNG streams (``ttml``, ``ttml.init``, Python, NumPy, PyTorch)
 
-Integrates cleanly with Andy's sub-communicator ``ranks=`` support (PR #67866):
-when running multi-rank MPI GRPO (``ttt_remote_sync`` / ``ttt_remote_async``),
-passes ``ranks=[0]`` so trainer rank 0 checkpoints without hanging on the idle
-rollout rank.
+Integrates with sub-communicator ``ranks=`` support: when running multi-rank
+MPI GRPO (``ttt_remote_sync`` / ``ttt_remote_async``), passes ``ranks=[0]``
+so trainer rank 0 checkpoints without hanging on the idle rollout rank.
 """
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import math
 import os
 import re
 from dataclasses import asdict
@@ -41,7 +41,7 @@ class _TrainableDcpModelView:
     """Adapter presenting only ``requires_grad=True`` parameters to DCP while preserving ``named_modules()``.
 
     Used for ``LoraModel`` when ``ttml.distributed_checkpointing`` does not yet expose
-    a native ``trainable_only=`` flag (#68109): DCP writes and loads only the trainable
+    a native ``trainable_only=`` flag: DCP writes and loads only the trainable
     adapter weights under their exact ``model/<fqn>`` keys, leaving frozen base weights
     untouched on disk and in DRAM.
     """
@@ -73,13 +73,13 @@ def _supports_kwarg(fn: Any, name: str) -> bool:
 
 
 def resolve_dcp_ranks(config: Any, dcp_fn: Any) -> Optional[List[int]]:
-    """Determine ``ranks=`` for ``dcp.save`` / ``dcp.load`` under multi-rank MPI GRPO (#67866).
+    """Determine ``ranks=`` for ``dcp.save`` / ``dcp.load`` under multi-rank MPI GRPO.
 
     In ``ttt_remote_sync`` / ``ttt_remote_async`` jobs, MPI world contains both
     the trainer rank (rank 0) and the rollout rank (rank 1). Passing ``ranks=[0]``
     lets DCP run over the trainer-only sub-communicator without blocking on
-    rank 1. In non-MPI backends (``ttml_in_process_sync``, ``dgen_sync``,
-    ``dgen_async``), returns ``None`` (all ranks in the current context).
+    rank 1. In non-MPI backends (``ttml_in_process_sync``, ``http_remote_sync``,
+    ``http_remote_async``), returns ``None`` (all ranks in the current context).
     """
     backend = getattr(config, "backend", None)
     uses_mpi = getattr(backend, "transport", None) == "mpi"
@@ -88,7 +88,7 @@ def resolve_dcp_ranks(config: Any, dcp_fn: Any) -> Optional[List[int]]:
     if not _supports_kwarg(dcp_fn, "ranks"):
         raise RuntimeError(
             "GRPO DCP checkpointing under MPI rollout backends (ttt_remote_sync / ttt_remote_async) "
-            "requires ttml.distributed_checkpointing support for `ranks=` (PR #67866) so trainer rank 0 "
+            "requires ttml.distributed_checkpointing support for `ranks=` so trainer rank 0 "
             "can checkpoint without hanging on rollout rank 1."
         )
     return [0]
@@ -101,10 +101,25 @@ def _stateful(obj: Any) -> Any:
     return None
 
 
+def _is_rank0() -> bool:
+    """Return True on rank 0 (or whenever no distributed context is initialized)."""
+    try:
+        import ttml
+
+        ctx = ttml.autograd.AutoContext.get_instance()
+        if not ctx.is_distributed_context_initialized():
+            return True
+        return int(ctx.get_distributed_context().rank()) == 0
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def _json_safe(value: Any) -> Any:
     """Best-effort JSON-safe conversion for GRPOConfig metadata stored in the DCP header."""
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if value is None or isinstance(value, (bool, int, str)):
         return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, dict):
@@ -170,9 +185,12 @@ def save_dcp_checkpoint(
     state_dir = ckpt_dir / DCP_STATE_SUBDIR
 
     is_lora = isinstance(model, LoraModel)
+    lr_val = _json_safe(float(learning_rate)) if learning_rate is not None else None
     header: Dict[str, Any] = {
+        "step": int(step),
         "global_step": int(step),
-        "learning_rate": float(learning_rate) if learning_rate is not None else None,
+        "learning_rate": lr_val,
+        "model_source": model_source,
         "peft_enabled": is_lora,
         "grpo_config": _json_safe(grpo_config) if grpo_config is not None else None,
     }
@@ -196,31 +214,32 @@ def save_dcp_checkpoint(
 
     dcp.save(str(state_dir), **save_kwargs)
 
-    if model_source:
-        try:
-            from transformers import AutoConfig
+    if _is_rank0():
+        if model_source:
+            try:
+                from transformers import AutoConfig
 
-            hf_config = AutoConfig.from_pretrained(model_source)
-            hf_config.save_pretrained(ckpt_dir)
-        except Exception as exc:
-            logging.warning("Could not save HF config for %s: %s", model_source, exc)
+                hf_config = AutoConfig.from_pretrained(model_source)
+                hf_config.save_pretrained(ckpt_dir)
+            except Exception as exc:
+                logging.warning("Could not save HF config for %s: %s", model_source, exc)
 
-    if tokenizer is not None:
-        tokenizer.save_pretrained(ckpt_dir)
-
-    if grpo_config is not None:
-        gen_config: Dict[str, Any] = {
-            "temperature": grpo_config.temperature,
-            "max_new_tokens": grpo_config.max_completion_length,
-        }
         if tokenizer is not None:
-            gen_config["eos_token_id"] = tokenizer.eos_token_id
-            gen_config["pad_token_id"] = tokenizer.pad_token_id
-        with open(ckpt_dir / "generation_config.json", "w", encoding="utf-8") as f:
-            json.dump(gen_config, f, indent=2)
+            tokenizer.save_pretrained(ckpt_dir)
 
-    with open(ckpt_dir / "timestamp.txt", "w", encoding="utf-8") as f:
-        f.write(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC\n"))
+        if grpo_config is not None:
+            gen_config: Dict[str, Any] = {
+                "temperature": grpo_config.temperature,
+                "max_new_tokens": grpo_config.max_completion_length,
+            }
+            if tokenizer is not None:
+                gen_config["eos_token_id"] = tokenizer.eos_token_id
+                gen_config["pad_token_id"] = tokenizer.pad_token_id
+            with open(ckpt_dir / "generation_config.json", "w", encoding="utf-8") as f:
+                json.dump(gen_config, f, indent=2)
+
+        with open(ckpt_dir / "timestamp.txt", "w", encoding="utf-8") as f:
+            f.write(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC\n"))
 
     return str(ckpt_dir)
 
@@ -237,7 +256,7 @@ def load_dcp_checkpoint(
 ) -> Dict[str, Any]:
     """Restore model, optimizer, LR scheduler, prompt-batch cursor, and all RNGs from a GRPO DCP checkpoint.
 
-    Returns the saved ``header`` dict (including ``global_step``).
+    Returns the saved ``header`` dict (including ``step`` / ``global_step``).
     """
     state_dir = resolve_state_dir(ckpt_dir)
     is_lora = isinstance(model, LoraModel)
@@ -258,5 +277,7 @@ def load_dcp_checkpoint(
     if ranks is not None:
         load_kwargs["ranks"] = ranks
 
-    dcp.load(str(state_dir), **load_kwargs)
+    result = dcp.load(str(state_dir), **load_kwargs)
+    if result is not None and hasattr(result, "header") and result.header is not None:
+        return dict(result.header)
     return dict(dcp.read_header(str(state_dir)))
