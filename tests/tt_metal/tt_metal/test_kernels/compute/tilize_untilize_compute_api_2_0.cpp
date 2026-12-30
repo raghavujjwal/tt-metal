@@ -7,9 +7,11 @@
 // every tile row is reserved (from L1: and waited for) at once and each block is picked by the block op's tile
 // indices; + 8, untilize: packed with ReLU, the init's Relu::MaxThreshold at 0.5; + 16, untilize to out tiles that are
 // not 32x32: Dest holds 32x32 tiles, dest_full_tiles; + 32, untilize: the init is called for every block, right
-// before its pack (after the math), instead of once before the loop), rows (tile rows), block, full (row
-// width in tiles), entry (tiles per DFB entry; divides block, so DFB counts are tiles / entry), rt (untilize: tile rows
-// per call; divides rows), off (untilize: Dest offset, used as both tile_dst_ct_offset and tile_dst_rt_offset).
+// before its pack (after the math), instead of once before the loop; + 64, untilize: narrow_row with row_num_datums
+// FACE_C_DIM, the first face column of each tile, so a tile row takes full / 2 out tiles), rows (tile rows), block,
+// full (row width in tiles), entry (tiles per DFB entry; divides block, so DFB counts are tiles / entry), rt (untilize:
+// tile rows per call; divides rows), off (untilize: Dest offset, used as both tile_dst_ct_offset and
+// tile_dst_rt_offset).
 //   * tilize: per tile row, tilize_block of `block` tiles from a row-major in DFB (rows `block` tiles wide) to out.
 //     tilize_block self-syncs Dest. With entry > 1 all tile rows are waited for at once and each is picked by
 //     tilize_block's tile indices (row r starts at tile r * block).
@@ -44,6 +46,9 @@ void kernel_main() {
     constexpr std::uint32_t relu_threshold = relu == ex::Relu::None ? 0 : 0x3f00;  // Float16_b 0.5
     constexpr bool dest_full = (get_arg(args::op) & 16) != 0;
     constexpr bool late_init = (get_arg(args::op) & 32) != 0;
+    constexpr bool narrow = (get_arg(args::op) & 64) != 0;
+    constexpr std::uint32_t row_datums = narrow ? FACE_C_DIM : TILE_C_DIM;
+    constexpr std::uint32_t out_div = narrow ? 2 : 1;  // tile rows of narrow rows are half as wide in out tiles
     constexpr std::uint32_t rows = get_arg(args::rows);
     constexpr std::uint32_t block = get_arg(args::block);
     constexpr std::uint32_t full = get_arg(args::full);
@@ -52,6 +57,7 @@ void kernel_main() {
     constexpr std::uint32_t off = get_arg(args::off);
     static_assert(full % block == 0, "no tails: block must divide the row width");
     static_assert(block % entry == 0, "a block is whole DFB entries");
+    static_assert(rt * full % (out_div * entry) == 0, "the rows of one reserve are whole DFB entries");
 #ifdef ARCH_QUASAR
     static_assert(op != 2, "op 2 (untilize from L1) is Blackhole-only: its body is empty on Quasar");
 #endif
@@ -87,8 +93,8 @@ void kernel_main() {
                 block,
                 full,
                 false /*diagonal*/,
-                false /*narrow_row*/,
-                TILE_C_DIM /*row_num_datums*/,
+                narrow /*narrow_row*/,
+                row_datums /*row_num_datums*/,
                 false /*dense*/,
                 true /*configure_remap*/,
                 relu,
@@ -99,11 +105,11 @@ void kernel_main() {
             untilize_init();
         }
         if constexpr (at_once) {
-            out.reserve_back(rows * full / entry);
+            out.reserve_back(rows * full / out_div / entry);
         }
         for (std::uint32_t r = 0; r < rows; r += rt) {
             if constexpr (!at_once) {
-                out.reserve_back(rt * full / entry);
+                out.reserve_back(rt * full / out_div / entry);
             }
             for (std::uint32_t c = 0; c < full / block; ++c) {
                 in.wait_front(rt * block / entry);
@@ -118,21 +124,22 @@ void kernel_main() {
                     block,
                     full,
                     false /*diagonal*/,
-                    false /*narrow_row*/,
-                    TILE_C_DIM /*row_num_datums*/,
+                    narrow /*narrow_row*/,
+                    row_datums /*row_num_datums*/,
                     off /*tile_dst_ct_offset*/,
                     false /*dense*/,
                     rt /*block_rt_dim*/,
-                    dest_full>(out.template back<Out>(), c, off /*tile_dst_rt_offset*/, at_once ? r * full : 0);
+                    dest_full>(
+                    out.template back<Out>(), c, off /*tile_dst_rt_offset*/, at_once ? r * full / out_div : 0);
                 ckernel::tile_regs_release();
                 in.pop_front(rt * block / entry);
             }
             if constexpr (!at_once) {
-                out.push_back(rt * full / entry);
+                out.push_back(rt * full / out_div / entry);
             }
         }
         if constexpr (at_once) {
-            out.push_back(rows * full / entry);
+            out.push_back(rows * full / out_div / entry);
         }
         ex::pack_untilize_uninit(out.template back<Out>());
     } else {

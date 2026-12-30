@@ -324,6 +324,8 @@ inline void _llk_pack_untilize_strided_mop_config_(const std::uint8_t buf_desc_i
     LLK_ASSERT(
         l1_shape.num_faces_r_dim == 1 && l1_shape.num_faces_c_dim == dest_shape.num_faces_c_dim && l1_shape.face_r_dim <= dest_shape.face_r_dim,
         "Strided pack untilize of another Dest tile shape packs rows of the top faces only");
+    LLK_ASSERT(
+        next_tile_dest_rows / PACR_STRIDE_ROWS < ckernel::pack::PACR_STRIDE_ROW_INC_LIMIT, "Dest rows to the next tile exceed the PACR_STRIDE row increment");
 
     // Packs one 4-row group of a face, then steps L1 one face column right and Dest to the next face along the output row.
     const auto pack_face_rows = [buf_desc_id](const std::uint32_t dest_rows_to_next_face)
