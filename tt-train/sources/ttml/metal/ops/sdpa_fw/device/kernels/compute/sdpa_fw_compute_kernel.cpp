@@ -348,7 +348,7 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
 
         // (2) alpha = exp(scale * (old max - new max)): the running sum and output of the previous steps
         //     were computed against the old max, so they get scaled by alpha before this step's are added.
-        //     alpha's exp gives exactly 1 at 0 (sdpa_exp_21f_tti, C0_ONE), and the running sum is rescaled in
+        //     alpha's exp gives exactly 1 at 0 (sdpa_exp_21f_tti, EXP_POLY_C0_ONE), and the running sum is rescaled in
         //     fp32 in the same pass as the accumulator (step 4), so both carry the same alpha and the ratio
         //     O / sum keeps no per-step bias (NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference).
         if (!first_step) {

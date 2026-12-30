@@ -20,23 +20,23 @@
 // SDPA's copy of the shared TTI exp, _sfpu_exp_21f_bf16_tti_ (ckernel_sfpu_exp.h), without its scale paths (the
 // scale is folded into LREG12 by sdpa_calculate_exponential_face_init). It computes 2^frac as
 // c0 + f * (c1 + f * c2), and adds two options:
-//  - C0_ONE: use a refit of that polynomial with c0 = 1 exactly (minimax relative error). The shared kernel's c0 is
-//    1.001953125 (an fp16 immediate), so exp(0) comes out 0.2% too large; with fp32 DEST nothing rounds that away.
-//    For the online softmax's alpha = exp(scale * (old max - new max)) that matters: the max is mostly unchanged,
-//    so alpha = exp(0) would grow the running sum and O at every K/V step, and the lse with them. With C0_ONE,
-//    exp(0) = 1 and, the polynomial staying below 2, exp(x) <= 1 for every x <= 0. Its relative error is +-0.21%,
-//    against +0.20% / -0.16% for the shared coefficients. c1 and c2 are loaded here (c2 into LREG4), so the
-//    init's c2 in LREG13 stays the shared one for the other exps.
+//  - EXP_POLY_C0_ONE: use a refit of that polynomial with c0 = 1 exactly (minimax relative error). The shared
+//    kernel's c0 is 1.001953125 (an fp16 immediate), so exp(0) comes out 0.2% too large; with fp32 DEST nothing
+//    rounds that away. For the online softmax's alpha = exp(scale * (old max - new max)) that matters: the max is
+//    mostly unchanged, so alpha = exp(0) would grow the running sum and O at every K/V step, and the lse with them.
+//    With EXP_POLY_C0_ONE, exp(0) = 1 and, the polynomial staying below 2, exp(x) <= 1 for every x <= 0. Its relative
+//    error is +-0.21%, against +0.20% / -0.16% for the shared coefficients. c1 and c2 are loaded here (c2 into LREG4),
+//    so the init's c2 in LREG13 stays the shared one for the other exps.
 //  - TRUNC_TF32: clear the low 13 mantissa bits of each result before the store, one SFPAND with the mask in
 //    LREG4: the value a matmul reads back from an fp32 CB through SrcA/SrcB, which hold Tf32.
-template <int ITERATIONS, bool C0_ONE, bool TRUNC_TF32, bool is_fp32_dest_acc_en>
+template <int ITERATIONS, bool EXP_POLY_C0_ONE, bool TRUNC_TF32, bool is_fp32_dest_acc_en>
 inline void sdpa_exp_21f_tti() {
-    static_assert(!(C0_ONE && TRUNC_TF32), "both use LREG4");
-    //   LREG4 = c2 (C0_ONE) or 0xFFFFE000 (TRUNC_TF32), LREG5 = 127.0f, LREG6 = c1, LREG7 = c0,
+    static_assert(!(EXP_POLY_C0_ONE && TRUNC_TF32), "both use LREG4");
+    //   LREG4 = c2 (EXP_POLY_C0_ONE) or 0xFFFFE000 (TRUNC_TF32), LREG5 = 127.0f, LREG6 = c1, LREG7 = c0,
     //   LREG12 = scale * (1/ln2) and LREG13 = c2 (shared coefficients), both from the init.
     //   Scratch: LREG0..3, as in the shared kernel.
-    constexpr uint32_t lreg_c2 = C0_ONE ? p_sfpu::LREG4 : p_sfpu::LREG13;
-    if constexpr (C0_ONE) {
+    constexpr uint32_t lreg_c2 = EXP_POLY_C0_ONE ? p_sfpu::LREG4 : p_sfpu::LREG13;
+    if constexpr (EXP_POLY_C0_ONE) {
         ckernel::sfpu::_sfpu_load_imm32_(p_sfpu::LREG4, 0x27A8EDE5U);     // c2 = 4.6887293e-15f
         ckernel::sfpu::_sfpu_load_imm32_(p_sfpu::LREG6, 0x33AA7C18U);     // c1 = 7.9388144e-08f
         TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATB, 0x3f80);  // c0 = 1.0f
@@ -96,7 +96,7 @@ inline void sdpa_exp_21f_tti() {
 template <int ITERATIONS, bool TRUNC_TF32, bool is_fp32_dest_acc_en>
 void sdpa_calculate_exponential_face() {
     if constexpr (TRUNC_TF32) {
-        sdpa_exp_21f_tti<ITERATIONS, /* C0_ONE */ false, /* TRUNC_TF32 */ true, is_fp32_dest_acc_en>();
+        sdpa_exp_21f_tti<ITERATIONS, /* EXP_POLY_C0_ONE */ false, /* TRUNC_TF32 */ true, is_fp32_dest_acc_en>();
     } else {
         ckernel::sfpu::_sfpu_exp_21f_bf16_tti_<
             /* SCALE_EN */ false,
@@ -156,7 +156,7 @@ inline void sdpa_calculate_exponential_first_column() {
     }
         .set(ADDR_MOD_6);
 
-    sdpa_exp_21f_tti<ITERATIONS_HALF_FACE, /* C0_ONE */ true, /* TRUNC_TF32 */ false, DST_ACCUM_MODE>();
+    sdpa_exp_21f_tti<ITERATIONS_HALF_FACE, /* EXP_POLY_C0_ONE */ true, /* TRUNC_TF32 */ false, DST_ACCUM_MODE>();
 
     // ADDR_MOD_6 is the LLK's dest += 2 invariant (set by _llk_math_hw_configure_), which every op that
     // reprograms it restores before returning: the next SFPU op (e.g. binary_max_tile) would step by 4.
