@@ -34,6 +34,7 @@ from helpers.param_config import (
     runtime,
     select_perf_input_dimensions,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
@@ -41,6 +42,8 @@ from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_INDEX,
     DEST_SYNC,
+    IN_TILE_DIMS,
+    MATH_TILE_SHAPE_COMPILE_TIME,
     LOOP_FACTOR,
     MATH_TRANSPOSE_FACES,
     NUM_BLOCKS,
@@ -362,7 +365,15 @@ def run_transpose_dest(
             DEST_SYNC(dest_sync),
             MATH_TRANSPOSE_FACES(math_transpose_faces),
             TRANSPOSE_BLOCK(transpose_block),
-        ],
+        ]
+        + (
+            [
+                compile_only(MATH_TILE_SHAPE_COMPILE_TIME()),
+                compile_only(IN_TILE_DIMS(tile_rows, tile_cols, tile_rows, tile_cols)),
+            ]
+            if is_perf
+            else []
+        ),
         "runtimes": [
             generate_input_dim(input_dimensions, input_dimensions),
             TILE_COUNT(tile_cnt_A),
