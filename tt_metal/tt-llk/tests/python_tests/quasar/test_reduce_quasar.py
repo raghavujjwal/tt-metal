@@ -43,6 +43,7 @@ from helpers.param_config import (
     runtime,
     select_perf_tile_sizes,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.reduce_perf_matrix import reduce_to_one_modes
 from helpers.stimuli_config import StimuliConfig
@@ -50,9 +51,11 @@ from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_variant_parameters import (
     DENSE_TILES,
     DEST_SYNC,
+    IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
+    MATH_TILE_SHAPE_COMPILE_TIME,
     NUM_FACES,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
@@ -342,17 +345,25 @@ def test_reduce_quasar(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
+    templates = [
+        LOOP_FACTOR(loop_factor),
+        MATH_FIDELITY(math_fidelity),
+        MATH_OP(mathop=mathop, pool_type=pool_type),
+        UNPACKER_ENGINE_SEL(),
+        DEST_SYNC(dest_sync),
+        DENSE_TILES(dense_tiles),
+    ]
+    if is_perf:
+        tile_rows, tile_cols = tile_shape.tile_dims
+        templates += [
+            compile_only(MATH_TILE_SHAPE_COMPILE_TIME()),
+            compile_only(IN_TILE_DIMS(tile_rows, tile_cols, tile_rows, tile_cols)),
+        ]
+
     test_config_kwargs = {
         "test_name": "sources/quasar/reduce_quasar_test.cpp",
         "formats": formats,
-        "templates": [
-            LOOP_FACTOR(loop_factor),
-            MATH_FIDELITY(math_fidelity),
-            MATH_OP(mathop=mathop, pool_type=pool_type),
-            UNPACKER_ENGINE_SEL(),
-            DEST_SYNC(dest_sync),
-            DENSE_TILES(dense_tiles),
-        ],
+        "templates": templates,
         "runtimes": [
             generate_input_dim(
                 input_dimensions,
