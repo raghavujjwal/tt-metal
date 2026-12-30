@@ -35,15 +35,8 @@ template <DataFormat DATA_FORMAT, int ITERATIONS = 8>
 ALWI void copy_dest_values(uint32_t idst_in, uint32_t idst_out, VectorMode vector_mode = VectorMode::RC) {
 #ifdef ARCH_QUASAR
     static_assert(ITERATIONS == 8, "copy_dest_values: ITERATIONS is fixed at 8 on Quasar");
-    MATH((SFPU_BINARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        copy_dest_value,
-        (DATA_FORMAT, false /*APPROXIMATE*/),
-        idst_in,
-        idst_out,
-        0 /*unused*/,
-        vector_mode)));
+    MATH((::ckernel::_sfpu_binary_check_<DST_SYNC_MODE, DST_ACCUM_MODE>(idst_in, idst_out, idst_out, vector_mode)));
+    MATH((sfpu::copy_dest_value_tile<DATA_FORMAT, ITERATIONS>(idst_in, idst_out, vector_mode)));
 #else
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE,

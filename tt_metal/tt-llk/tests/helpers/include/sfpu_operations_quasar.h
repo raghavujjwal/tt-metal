@@ -3844,6 +3844,11 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
                     template run<DST_SYNC, is_fp32_dest_acc_en>(src0_tile, src1_tile, dst_tile, vector_mode);
             }
         }
+        else if constexpr (ITERATIONS == 8 && (is_fp32_dest_acc_en || dst_rounding_mode == ckernel::DstRoundingMode::Default))
+        {
+            ckernel::sfpu::SfpuDestOp<ckernel::sfpu::BinaryFloatMath<BinaryOp::ADD>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::
+                template run<DST_SYNC, is_fp32_dest_acc_en>(src0_tile, src1_tile, dst_tile, vector_mode);
+        }
         else if constexpr (kComputeApiKernels)
         {
             SFPU_BINARY_CALL_TINY_TILE(
@@ -3877,31 +3882,45 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
     }
     else if constexpr (OP == BinaryOp::SUB)
     {
-        // Int32 SUB is not ported to Quasar (sub_int_sfpu.h is WH-only); float path only.
-        SFPU_BINARY_CALL_TINY_TILE(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            TILE_SHAPE,
-            calculate_sfpu_binary,
-            (APPROXIMATION_MODE, BinaryOp::SUB, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
-            src0_tile,
-            src1_tile,
-            dst_tile,
-            vector_mode);
+        if constexpr (ITERATIONS == 8 && (is_fp32_dest_acc_en || dst_rounding_mode == ckernel::DstRoundingMode::Default))
+        {
+            ckernel::sfpu::SfpuDestOp<ckernel::sfpu::BinaryFloatMath<BinaryOp::SUB>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::
+                template run<DST_SYNC, is_fp32_dest_acc_en>(src0_tile, src1_tile, dst_tile, vector_mode);
+        }
+        else
+        {
+            SFPU_BINARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                calculate_sfpu_binary,
+                (APPROXIMATION_MODE, BinaryOp::SUB, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
+                src0_tile,
+                src1_tile,
+                dst_tile,
+                vector_mode);
+        }
     }
     else if constexpr (OP == BinaryOp::RSUB)
     {
-        // Float path only (dst = src1 - src0); int RSUB is BinaryOp::RSUB_INT32.
-        SFPU_BINARY_CALL_TINY_TILE(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            TILE_SHAPE,
-            calculate_sfpu_binary,
-            (APPROXIMATION_MODE, BinaryOp::RSUB, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
-            src0_tile,
-            src1_tile,
-            dst_tile,
-            vector_mode);
+        if constexpr (ITERATIONS == 8 && (is_fp32_dest_acc_en || dst_rounding_mode == ckernel::DstRoundingMode::Default))
+        {
+            ckernel::sfpu::SfpuDestOp<ckernel::sfpu::BinaryFloatMath<BinaryOp::RSUB>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::
+                template run<DST_SYNC, is_fp32_dest_acc_en>(src0_tile, src1_tile, dst_tile, vector_mode);
+        }
+        else
+        {
+            SFPU_BINARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                calculate_sfpu_binary,
+                (APPROXIMATION_MODE, BinaryOp::RSUB, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
+                src0_tile,
+                src1_tile,
+                dst_tile,
+                vector_mode);
+        }
     }
     else if constexpr (OP == BinaryOp::GT)
     {
@@ -3987,18 +4006,25 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
         }
         else
         {
-            // Through the same wrapper mul_binary_tile calls, so these tests cover it.
             static_assert(dst_rounding_mode == ckernel::DstRoundingMode::Default, "MUL does not narrow, so it implements Default rounding only");
-            SFPU_BINARY_CALL_TINY_TILE(
-                DST_SYNC,
-                is_fp32_dest_acc_en,
-                TILE_SHAPE,
-                calculate_sfpu_binary_mul,
-                (APPROXIMATION_MODE, BinaryOp::MUL, ITERATIONS, is_fp32_dest_acc_en),
-                src0_tile,
-                src1_tile,
-                dst_tile,
-                vector_mode);
+            if constexpr (ITERATIONS == 8)
+            {
+                ckernel::sfpu::SfpuDestOp<ckernel::sfpu::BinaryFloatMath<BinaryOp::MUL>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::
+                    template run<DST_SYNC, is_fp32_dest_acc_en>(src0_tile, src1_tile, dst_tile, vector_mode);
+            }
+            else
+            {
+                SFPU_BINARY_CALL_TINY_TILE(
+                    DST_SYNC,
+                    is_fp32_dest_acc_en,
+                    TILE_SHAPE,
+                    calculate_sfpu_binary_mul,
+                    (APPROXIMATION_MODE, BinaryOp::MUL, ITERATIONS, is_fp32_dest_acc_en),
+                    src0_tile,
+                    src1_tile,
+                    dst_tile,
+                    vector_mode);
+            }
         }
     }
     else if constexpr (OP == BinaryOp::DIV)
@@ -4065,108 +4091,36 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
         // (Int32 → INT32 for TEN-4674; UInt16/Int16/Int8/UInt8 keep dedicated modes).
         if (math_format == DataFormat::Int32)
         {
-            SFPU_BINARY_CALL_TINY_TILE(
-                DST_SYNC,
-                is_fp32_dest_acc_en,
-                TILE_SHAPE,
-                copy_dest_value,
-                (DataFormat::Int32, false, ITERATIONS),
-                src0_tile,
-                dst_tile,
-                0 /* unused */,
-                vector_mode);
+            ckernel::sfpu::copy_dest_value_tile<DataFormat::Int32, ITERATIONS, TILE_SHAPE>(src0_tile, dst_tile, vector_mode);
         }
         else if (math_format == DataFormat::Float16)
         {
-            SFPU_BINARY_CALL_TINY_TILE(
-                DST_SYNC,
-                is_fp32_dest_acc_en,
-                TILE_SHAPE,
-                copy_dest_value,
-                (DataFormat::Float16, false, ITERATIONS),
-                src0_tile,
-                dst_tile,
-                0 /* unused */,
-                vector_mode);
+            ckernel::sfpu::copy_dest_value_tile<DataFormat::Float16, ITERATIONS, TILE_SHAPE>(src0_tile, dst_tile, vector_mode);
         }
         else if (math_format == DataFormat::Float16_b)
         {
-            SFPU_BINARY_CALL_TINY_TILE(
-                DST_SYNC,
-                is_fp32_dest_acc_en,
-                TILE_SHAPE,
-                copy_dest_value,
-                (DataFormat::Float16_b, false, ITERATIONS),
-                src0_tile,
-                dst_tile,
-                0 /* unused */,
-                vector_mode);
+            ckernel::sfpu::copy_dest_value_tile<DataFormat::Float16_b, ITERATIONS, TILE_SHAPE>(src0_tile, dst_tile, vector_mode);
         }
         else if (math_format == DataFormat::UInt16)
         {
-            SFPU_BINARY_CALL_TINY_TILE(
-                DST_SYNC,
-                is_fp32_dest_acc_en,
-                TILE_SHAPE,
-                copy_dest_value,
-                (DataFormat::UInt16, false, ITERATIONS),
-                src0_tile,
-                dst_tile,
-                0 /* unused */,
-                vector_mode);
+            ckernel::sfpu::copy_dest_value_tile<DataFormat::UInt16, ITERATIONS, TILE_SHAPE>(src0_tile, dst_tile, vector_mode);
         }
         else if (math_format == DataFormat::Int16)
         {
-            SFPU_BINARY_CALL_TINY_TILE(
-                DST_SYNC,
-                is_fp32_dest_acc_en,
-                TILE_SHAPE,
-                copy_dest_value,
-                (DataFormat::Int16, false, ITERATIONS),
-                src0_tile,
-                dst_tile,
-                0 /* unused */,
-                vector_mode);
+            ckernel::sfpu::copy_dest_value_tile<DataFormat::Int16, ITERATIONS, TILE_SHAPE>(src0_tile, dst_tile, vector_mode);
         }
         else if (math_format == DataFormat::Int8)
         {
-            SFPU_BINARY_CALL_TINY_TILE(
-                DST_SYNC,
-                is_fp32_dest_acc_en,
-                TILE_SHAPE,
-                copy_dest_value,
-                (DataFormat::Int8, false, ITERATIONS),
-                src0_tile,
-                dst_tile,
-                0 /* unused */,
-                vector_mode);
+            ckernel::sfpu::copy_dest_value_tile<DataFormat::Int8, ITERATIONS, TILE_SHAPE>(src0_tile, dst_tile, vector_mode);
         }
         else if (math_format == DataFormat::UInt8)
         {
-            SFPU_BINARY_CALL_TINY_TILE(
-                DST_SYNC,
-                is_fp32_dest_acc_en,
-                TILE_SHAPE,
-                copy_dest_value,
-                (DataFormat::UInt8, false, ITERATIONS),
-                src0_tile,
-                dst_tile,
-                0 /* unused */,
-                vector_mode);
+            ckernel::sfpu::copy_dest_value_tile<DataFormat::UInt8, ITERATIONS, TILE_SHAPE>(src0_tile, dst_tile, vector_mode);
         }
         else
         {
             // Float32 and Tf32 both map to sfpmem::FP32 inside copy_dest_value.
-            SFPU_BINARY_CALL_TINY_TILE(
-                DST_SYNC,
-                is_fp32_dest_acc_en,
-                TILE_SHAPE,
-                copy_dest_value,
-                (DataFormat::Float32, false, ITERATIONS),
-                src0_tile,
-                dst_tile,
-                0 /* unused */,
-                vector_mode);
+            ckernel::sfpu::copy_dest_value_tile<DataFormat::Float32, ITERATIONS, TILE_SHAPE>(src0_tile, dst_tile, vector_mode);
         }
     }
     else if constexpr (OP == BinaryOp::GCD)
@@ -4367,15 +4321,23 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
     else if constexpr (OP == BinaryOp::RSUB_INT32)
     {
         // out = in1 - in0, two's complement, INT32 layout as in the Blackhole harness.
-        SFPU_BINARY_CALL(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            calculate_rsub_int,
-            (APPROXIMATION_MODE, ckernel::InstrModLoadStore::INT32, ITERATIONS),
-            src0_tile,
-            src1_tile,
-            dst_tile,
-            VectorMode::RC);
+        if constexpr (ITERATIONS == 8)
+        {
+            ckernel::sfpu::calculate_rsub_int_tile_replay<ckernel::InstrModLoadStore::INT32, ITERATIONS, TILE_SHAPE>(
+                src0_tile, src1_tile, dst_tile, VectorMode::RC);
+        }
+        else
+        {
+            SFPU_BINARY_CALL(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                calculate_rsub_int,
+                (APPROXIMATION_MODE, ckernel::InstrModLoadStore::INT32, ITERATIONS),
+                src0_tile,
+                src1_tile,
+                dst_tile,
+                VectorMode::RC);
+        }
     }
     else if constexpr (OP == BinaryOp::DIV_INT32)
     {

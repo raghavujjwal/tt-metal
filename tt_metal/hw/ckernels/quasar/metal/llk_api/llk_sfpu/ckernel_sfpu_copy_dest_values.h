@@ -77,6 +77,56 @@ inline void copy_dest_value(
     }
 }
 
+/// Replay slots 0..3 hold the recorded copy_dest_value_tile body (2 SFPLOAD + 2 SFPSTORE).
+constexpr std::uint32_t COPY_DEST_TILE_REPLAY_SLOT = 0;
+constexpr std::uint32_t COPY_DEST_TILE_REPLAY_LEN = 4;
+static_assert(COPY_DEST_TILE_REPLAY_SLOT + COPY_DEST_TILE_REPLAY_LEN <= 16, "must stay below the HiFi phase-major replay slots");
+
+/**
+ * @brief Copy one Dest tile onto another, bit-exact, with a once-per-tile 2-row-pair replay.
+ *
+ * Records replay slots 0..3 (2 SFPLOAD, 2 SFPSTORE) on every call, so an op that records into those slots at init
+ * time must be re-initialised after this one. The Dest advance (INCRWC, 4 rows) is issued after each replay, outside
+ * the recorded body. Only ITERATIONS == 8 is supported.
+ *
+ * VectorMode: RC copies all 4 faces, R faces 0 and 1, C faces 0 and 2, any other mode face 0 only.
+ *
+ * @tparam DATA_FORMAT: Dest encoding, as for @ref copy_dest_value.
+ * @tparam ITERATIONS: SFPU passes per face; must be 8.
+ * @tparam TILE_SHAPE: Destination tile shape used to derive the tile stride.
+ * @param dst_index_in: Dest tile index to copy from.
+ * @param dst_index_out: Dest tile index to copy to.
+ * @param vector_mode: Faces to copy.
+ */
+template <
+    DataFormat DATA_FORMAT,
+    int ITERATIONS = SFPU_ITERATIONS,
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+inline void copy_dest_value_tile(
+    const std::uint32_t dst_index_in,
+    const std::uint32_t dst_index_out,
+    const VectorMode vector_mode = VectorMode::RC) {
+    static_assert(ITERATIONS == 8, "copy_dest_value_tile expects 8 SFP row pairs per face");
+    constexpr std::uint32_t SFPMEM_MODE = _sfpu_sfpmem_type_<DATA_FORMAT>();
+    constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
+    constexpr std::uint32_t S = ckernel::math::SFP_ROWS;
+    const std::uint32_t in_offset = dst_index_in * tile_stride;
+    const std::uint32_t out_offset = dst_index_out * tile_stride;
+    _llk_math_eltwise_sfpu_start_<TILE_SHAPE>(0);
+    TTI_REPLAY(COPY_DEST_TILE_REPLAY_SLOT, COPY_DEST_TILE_REPLAY_LEN, 0, 0, 0 /*execute_while_loading*/, 1 /*load_mode*/);
+    TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, in_offset);
+    TT_SFPLOAD(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, in_offset + S);
+    TT_SFPSTORE(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, out_offset);
+    TT_SFPSTORE(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, out_offset + S);
+    // 2 row pairs (4 rows) per replay, so 4 replays per 16-row face.
+    _llk_math_eltwise_sfpu_replay_incr_faces_<
+        ITERATIONS / 2,
+        COPY_DEST_TILE_REPLAY_SLOT,
+        COPY_DEST_TILE_REPLAY_LEN,
+        2 * S>(vector_mode);
+    _llk_math_eltwise_sfpu_done_();
+}
+
 /**
  * @brief Format-agnostic Dest tile copy via sfpi vFloat (deprecated).
  *
