@@ -46,9 +46,11 @@ from helpers.test_variant_parameters import (
     BROADCAST_TYPE,
     DEST_SYNC,
     ENABLE_DIRECT_INDEXING,
+    IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
+    MATH_TILE_SHAPE_COMPILE_TIME,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_FACES_C_DIM,
@@ -389,6 +391,21 @@ def test_eltwise_binary(
             REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
         ]
         + ([compile_only(RUN_TWICE())] if run_twice else [])
+        + (
+            [
+                compile_only(MATH_TILE_SHAPE_COMPILE_TIME()),
+                compile_only(
+                    IN_TILE_DIMS(
+                        tile_shape.tile_dims[0],
+                        tile_shape.tile_dims[1],
+                        tile_shape.tile_dims[0],
+                        tile_shape.tile_dims[1],
+                    )
+                ),
+            ]
+            if is_perf
+            else []
+        )
         + ([compile_only(REINIT_DECOY_FORMAT(decoy_format))] if decoy_format else [])
         + ([compile_only(REINIT_LOFI_BETWEEN_RUNS())] if lofi_between_runs else []),
         "runtimes": [
