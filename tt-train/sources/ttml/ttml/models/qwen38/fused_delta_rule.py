@@ -46,18 +46,31 @@ import importlib
 
 import numpy as np
 import ttnn
-from ttnn.operations.gated_delta_net_backward import gated_delta_net_backward
 
 import ttml
 from ttml.autograd import Function
 
 from .autograd_ops import _const_tile
 
-# The backward op's module keeps the last call's scratch tensors in a global
-# debug hook (_LAST_SCRATCH), pinning ~2 GB of DRAM at seq_len=16384. The
-# package re-exports the function under the module's name, so fetch the module
-# itself from the import system.
-_gdn_backward_module = importlib.import_module("ttnn.operations.gated_delta_net_backward.gated_delta_net_backward")
+_gdn_backward_fn = None
+_gdn_backward_module = None
+
+
+def _load_gdn_backward():
+    """Lazily import ``gated_delta_net_backward`` so ``delta_rule_impl='composite'`` does not require it."""
+    global _gdn_backward_fn, _gdn_backward_module
+    if _gdn_backward_fn is None:
+        from ttnn.operations.gated_delta_net_backward import gated_delta_net_backward
+
+        # The backward op's module keeps the last call's scratch tensors in a global
+        # debug hook (_LAST_SCRATCH), pinning ~2 GB of DRAM at seq_len=16384. The
+        # package re-exports the function under the module's name, so fetch the module
+        # itself from the import system.
+        _gdn_backward_fn = gated_delta_net_backward
+        _gdn_backward_module = importlib.import_module(
+            "ttnn.operations.gated_delta_net_backward.gated_delta_net_backward"
+        )
+    return _gdn_backward_fn, _gdn_backward_module
 
 __all__ = [
     "FusedChunkGatedDeltaRule",
@@ -156,6 +169,7 @@ def flat_l2_norm(x, group: int, eps: float = 1e-6):
 class FusedChunkGatedDeltaRule(Function):
     @staticmethod
     def forward(ctx, q, k, v, g, beta, chunk_size, scale):
+        _load_gdn_backward()
         q_val, k_val, v_val = q.get_value(), k.get_value(), v.get_value()
         batch, seq, heads, _ = [int(d) for d in q_val.shape]
         if heads > MAX_HEADS:
@@ -182,10 +196,11 @@ class FusedChunkGatedDeltaRule(Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+        gdn_backward, gdn_module = _load_gdn_backward()
         q_val, k_val, v_val, g_val, beta_val = ctx.inputs
         batch, seq, heads, _ = [int(d) for d in q_val.shape]
         grad_output = ttnn.reshape(_as_bf16(grad_output), list(v_val.shape))
-        dq, dk, dv, dg, dbeta, _ = gated_delta_net_backward(
+        dq, dk, dv, dg, dbeta, _ = gdn_backward(
             q_val,
             k_val,
             v_val,
@@ -195,7 +210,7 @@ class FusedChunkGatedDeltaRule(Function):
             chunk_size=ctx.chunk_size,
             scale=ctx.scale,
         )
-        _gdn_backward_module._LAST_SCRATCH = {}
+        gdn_module._LAST_SCRATCH = {}
         ctx.inputs = None
         gate_shape = [batch, 1, seq, heads]
         return dq, dk, dv, ttnn.reshape(dg, gate_shape), ttnn.reshape(dbeta, gate_shape)
@@ -206,6 +221,7 @@ class FusedChunkGatedDeltaRuleFlat(Function):
 
     @staticmethod
     def forward(ctx, q, k, v, g, beta, gva_sum, chunk_size, scale, num_v_heads, key_dim):
+        _load_gdn_backward()
         q_val, k_val, v_val = q.get_value(), k.get_value(), v.get_value()
         batch, _, seq, q_width = [int(d) for d in q_val.shape]
         v_width = int(v_val.shape[3])
@@ -249,12 +265,13 @@ class FusedChunkGatedDeltaRuleFlat(Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+        gdn_backward, gdn_module = _load_gdn_backward()
         q3, k3, v3, g3, beta3, gva_sum, tinv = ctx.inputs
         batch, seq, q_width = [int(d) for d in q3.shape]
         v_width = int(v3.shape[2])
         num_v_heads = int(g3.shape[2])
         do3 = ttnn.reshape(_as_bf16(grad_output), [batch, seq, v_width])
-        dq, dk, dv, dg, dbeta, _ = gated_delta_net_backward(
+        dq, dk, dv, dg, dbeta, _ = gdn_backward(
             q3,
             k3,
             v3,
@@ -267,7 +284,7 @@ class FusedChunkGatedDeltaRuleFlat(Function):
             tinv=tinv,
         )
         ttnn.deallocate(tinv)
-        _gdn_backward_module._LAST_SCRATCH = {}
+        gdn_module._LAST_SCRATCH = {}
         ctx.inputs = None
         # dq/dk are per VALUE head [B, T, H_v*K]; sum the G copies of each key head.
         dq = ttnn.reshape(ttnn.matmul(dq, gva_sum), [batch, 1, seq, q_width])

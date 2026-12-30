@@ -32,6 +32,7 @@ class Qwen38HybridCache:
         self.num_layers = int(num_layers)
         self._kv: Dict[int, Tuple[ttml.autograd.Tensor, ttml.autograd.Tensor]] = {}
         self._deltanet: Dict[int, Tuple[ttml.autograd.Tensor, ttml.autograd.Tensor]] = {}
+        self._deltanet_seq_len: Dict[int, int] = {}
         self._seq_len: int = 0
 
     def get_seq_length(self) -> int:
@@ -77,12 +78,14 @@ class Qwen38HybridCache:
             ttml.autograd.create_tensor(ttnn.clone(conv_state.get_value()), requires_grad=False),
             ttml.autograd.create_tensor(ttnn.clone(h_state.get_value()), requires_grad=False),
         )
-        if not self._kv and new_tokens > 0:
-            # Track sequence length even for pure-DeltaNet truncated configs.
-            self._seq_len += int(new_tokens)
+        if new_tokens > 0:
+            layer_len = self._deltanet_seq_len.get(layer_idx, 0) + int(new_tokens)
+            self._deltanet_seq_len[layer_idx] = layer_len
+            self._seq_len = max(self._seq_len, layer_len)
 
     def clear(self) -> None:
         """Release all cached KV and recurrent DeltaNet device buffers."""
         self._kv.clear()
         self._deltanet.clear()
+        self._deltanet_seq_len.clear()
         self._seq_len = 0

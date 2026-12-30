@@ -92,6 +92,7 @@ import ttnn
 import ttml
 
 from .autograd_ops import (
+    autograd_bmm,
     autograd_concat,
     autograd_slice,
     autograd_split,
@@ -101,8 +102,8 @@ from .autograd_ops import (
 
 __all__ = ["wy_inverse", "chunk_gated_delta_rule", "recurrent_gated_delta_rule_step"]
 
-# Local aliases for the stock ttml autograd ops this module is built from.
-_mm = ttml.ops.matmul.matmul_op
+# Local aliases for the autograd ops this module is built from.
+_mm = autograd_bmm
 _add = ttml.ops.binary.add
 _sub = ttml.ops.binary.sub
 _mul = ttml.ops.binary.mul
