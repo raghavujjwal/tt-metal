@@ -1699,6 +1699,7 @@ class GRPOTrainer:
 
         # Constructor inputs (immutable during ``train``).
         self.config = config
+        self._device_config = device_config
         self.optimizer_dict = optimizer_dict
         self.callbacks: List[Any] = list(callbacks or [])
         self.model_source = model_source
@@ -1835,7 +1836,7 @@ class GRPOTrainer:
                 if sender_factory is not None:
                     sender = sender_factory(self.model, mesh_device)
                 else:
-                    if getattr(self._device_config, "enable_fsdp", False):
+                    if getattr(getattr(self, "_device_config", None), "enable_fsdp", False):
                         raise ValueError(
                             f"GRPOTrainer: rollout_backend={cfg.rollout_backend!r} with the default "
                             "DisaggregatedWeightSender does not support FSDP; supply a custom weight_sender_factory."
